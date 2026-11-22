@@ -6,8 +6,13 @@ import asyncio
 import logging
 import time
 from collections import deque
-from typing import Callable, Optional
+from collections.abc import Callable
+from dataclasses import dataclass
 
+from libs.proto.crypto.signer import StreamSigner
+from libs.proto.deadline import Deadline, effective_deadline
+from libs.proto.errors import ProtocolViolation, Scope, Status, StreamError, safe_text
+from libs.proto.stream.stream import SessionHost, Stream
 from libs.transport.frame import (
     MAX_STREAM_ID,
     Frame,
@@ -18,57 +23,68 @@ from libs.transport.frame import (
     parse_stream_data,
     parse_window_update,
 )
-from libs.transport.stream.deadline import Deadline, effective_deadline
-from libs.transport.stream.errors import ProtocolViolation, Scope, Status, StreamError, safe_text
-from libs.transport.stream.stream import Stream, StreamHost, StreamSigner
 
 log = logging.getLogger(__name__)
 
 __all__ = [
     "MAX_STALE_BYTES",
     "RETIRED_RING_FACTOR",
-    "StreamAuthorizer",
     "Denied",
+    "StreamAuthorizer",
     "StreamMultiplexer",
 ]
 
 MAX_STALE_BYTES = 8 * 1024 * 1024
 RETIRED_RING_FACTOR = 8
 
-StreamAuthorizer = Callable[[int, str, bytes, bytes, bytes], Optional[tuple[Status, str]]]
+StreamAuthorizer = Callable[[int, str, bytes, bytes, bytes], tuple[Status, str] | None]
 
 Denied = tuple[int, Status, str]
 
 
+@dataclass(frozen=True, slots=True)
+class ChannelInfo:
+    """Verified identity & binding properties exposed to streams and agent layers."""
+
+    peer_id: str
+    alpn: str
+    tls_version: str
+    channel_binding: bytes
+    is_client: bool
+    connection_id: str
+
+
 class StreamMultiplexer:
     __slots__ = (
-        "_host",
-        "_signer",
-        "_is_client",
-        "_bidi",
-        "_max_streams",
-        "_local_window",
-        "_authorizer",
-        "_streams",
-        "_pending",
         "_accept_ev",
-        "_next_sid",
+        "_authorizer",
+        "_bidi",
+        "_channel",
+        "_host",
+        "_is_client",
         "_last_peer_sid",
-        "_retired_cap",
+        "_local_window",
+        "_max_streams",
+        "_next_sid",
+        "_pending",
         "_retired",
+        "_retired_cap",
         "_retired_set",
+        "_signer",
         "_stale_bytes",
+        "_streams",
     )
 
     def __init__(
         self,
-        host: StreamHost,
+        host: SessionHost,
         signer: StreamSigner,
         *,
         is_client: bool,
         max_streams: int,
         local_window: int,
-        authorizer: Optional[StreamAuthorizer] = None,
+        channel: ChannelInfo,
+        authorizer: StreamAuthorizer | None = None,
     ) -> None:
 
         self._host = host
@@ -77,6 +93,7 @@ class StreamMultiplexer:
         self._bidi = False
         self._max_streams = max_streams
         self._local_window = local_window
+        self._channel = channel
         self._authorizer = authorizer
         self._streams: dict[int, Stream] = {}
         self._pending: dict[int, Stream] = {}
@@ -103,6 +120,14 @@ class StreamMultiplexer:
     def can_accept(self) -> bool:
         return (not self._is_client) or self._bidi
 
+    @property
+    def peer_id(self) -> str:
+        return self._channel.peer_id
+
+    @property
+    def channel_binding(self) -> bytes:
+        return self._channel.channel_binding
+
     def allocate(
         self,
         kind: str,
@@ -115,14 +140,12 @@ class StreamMultiplexer:
     ) -> tuple[Stream, Frame]:
         if not self.can_initiate:
             raise StreamError(
-                Status.FAILED_PRECONDITION,
                 "ROLE",
                 "cannot initiate streams",
                 scope=Scope.CALLER,
             )
         if len(self._streams) >= min(peer_max_streams, self._max_streams):
             raise StreamError(
-                Status.RESOURCE_EXHAUSTED,
                 "STREAM_LIMIT",
                 str(len(self._streams)),
                 scope=Scope.CALLER,
@@ -130,7 +153,6 @@ class StreamMultiplexer:
         sid = self._next_sid
         if sid > MAX_STREAM_ID:
             raise StreamError(
-                Status.RESOURCE_EXHAUSTED,
                 "STREAM_ID_EXHAUSTED",
                 scope=Scope.CALLER,
                 retryable=False,
@@ -141,14 +163,12 @@ class StreamMultiplexer:
             )
         except FrameError as exc:
             raise StreamError(
-                Status.INVALID_ARGUMENT,
                 exc.code,
                 exc.detail,
                 scope=Scope.CALLER,
             ) from None
         if frame.payload_len > self._host.peer_max_frame:
             raise StreamError(
-                Status.OUT_OF_RANGE,
                 "FRAME_TOO_LARGE_FOR_PEER",
                 str(frame.payload_len),
                 scope=Scope.CALLER,
@@ -161,6 +181,7 @@ class StreamMultiplexer:
             kind=kind,
             peer_window=peer_window,
             window=self._local_window,
+            open_body=frame.body,
             open_payload=payload,
             open_token=token,
             open_pop=pop,
@@ -172,17 +193,18 @@ class StreamMultiplexer:
     async def accept(
         self,
         *,
-        deadline: Optional[Deadline] = None,
-        timeout: Optional[float] = None,
+        deadline: Deadline | None = None,
+        timeout: float | None = None,
     ) -> Stream:
         if not self.can_accept:
             raise StreamError(
-                Status.FAILED_PRECONDITION,
                 "ROLE",
                 "accept not negotiated",
                 scope=Scope.CALLER,
             )
-        d = effective_deadline(deadline, timeout, default=self._host.op_timeout, op="accept")
+        d = effective_deadline(
+            deadline, timeout, default=self._host.op_timeout, op="accept"
+        )
         while True:
             while self._pending:
                 sid, st = next(iter(self._pending.items()))
@@ -192,8 +214,7 @@ class StreamMultiplexer:
             if self._host.is_stopping:
                 err = self._host.close_error
                 raise StreamError(
-                    err.status if err else Status.UNAVAILABLE,
-                    "CONN_CLOSED",
+                    err.code if err else "CONN_CLOSED",
                     str(err or ""),
                 )
             self._accept_ev.clear()
@@ -201,7 +222,7 @@ class StreamMultiplexer:
                 continue
             await d.run(self._accept_ev.wait(), "accept")
 
-    def on_open(self, frame: Frame, *, peer_window: int) -> Optional[Denied]:
+    def on_open(self, frame: Frame, *, peer_window: int) -> Denied | None:
         if not self.can_accept:
             raise ProtocolViolation("UNEXPECTED_OPEN")
         sid = frame.stream_id
@@ -218,7 +239,9 @@ class StreamMultiplexer:
         try:
             kind, payload = parse_open_stream_body(frame.body)
         except FrameError as exc:
-            raise ProtocolViolation("BAD_OPEN", exc.code, status=Status.INVALID_ARGUMENT) from None
+            raise ProtocolViolation(
+                "BAD_OPEN", exc.code, status=Status.INVALID_ARGUMENT
+            ) from None
         self._last_peer_sid = sid
 
         if self._authorizer is not None:
@@ -245,6 +268,7 @@ class StreamMultiplexer:
             open_payload=payload,
             open_token=frame.token,
             open_pop=frame.pop,
+            open_body=frame.body,
             signer=self._signer,
         )
         self._streams[sid] = st
@@ -259,7 +283,9 @@ class StreamMultiplexer:
         try:
             chunk = parse_stream_data(frame)
         except FrameError as exc:
-            raise ProtocolViolation("BAD_CHUNK", exc.code, status=Status.INVALID_ARGUMENT) from None
+            raise ProtocolViolation(
+                "BAD_CHUNK", exc.code, status=Status.INVALID_ARGUMENT
+            ) from None
         st.deliver(chunk)
 
     def on_window_update(self, frame: Frame) -> None:
@@ -273,7 +299,7 @@ class StreamMultiplexer:
         if st is not None:
             st.apply_credit(credits)
 
-    def on_cancel(self, frame: Frame) -> Optional[tuple[Stream, str]]:
+    def on_cancel(self, frame: Frame) -> tuple[Stream, str] | None:
         try:
             reason = parse_reason(frame.body, field="cancel")
         except FrameError as exc:
@@ -283,14 +309,16 @@ class StreamMultiplexer:
         st = self._lookup(frame, "CANCEL")
         return None if st is None else (st, f"peer:{reason}")
 
-    def _lookup(self, frame: Frame, what: str) -> Optional[Stream]:
+    def _lookup(self, frame: Frame, what: str) -> Stream | None:
         st = self._streams.get(frame.stream_id)
         if st is not None:
             return st
         if frame.stream_id in self._retired_set:
             self._stale_bytes += frame.payload_len
             if self._stale_bytes > MAX_STALE_BYTES:
-                raise ProtocolViolation("STALE_FLOOD", what, status=Status.RESOURCE_EXHAUSTED)
+                raise ProtocolViolation(
+                    "STALE_FLOOD", what, status=Status.RESOURCE_EXHAUSTED
+                )
             return None
         raise ProtocolViolation(
             "UNKNOWN_STREAM",
