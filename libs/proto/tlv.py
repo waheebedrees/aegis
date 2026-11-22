@@ -13,12 +13,13 @@ with HeaderRegistry.extend() using tags >= 0x1000.
 
 from __future__ import annotations
 
+import enum
 import struct
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
-import enum
-from libs.proto.status import Status, error, malformed
+
+from libs.proto.errors import Status, error
 
 
 class MsgType(enum.IntEnum):
@@ -47,10 +48,10 @@ def scope_for(mt: MsgType) -> Scope:
 
 
 __all__ = [
-    "MsgType",
-    "TLVEntry",
     "TLV_CRITICAL",
     "TLV_NONE",
+    "MsgType",
+    "TLVEntry",
 ]
 
 _TLV = struct.Struct(">HBH")

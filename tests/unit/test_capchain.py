@@ -11,11 +11,8 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Literal
 
-import pytest
-from local_pki import PKI, NodeSpec
-from pydantic import BaseModel, Field
-
 import libs.capchain as cc
+import pytest
 from aegis.clock import (
     Clock,
     ClockSkew,
@@ -29,7 +26,10 @@ from libs.transport.stream_session import (
     TransportConfig,
     TransportError,
 )
-from libs.transport.tls import TlsConnection, TransportSetupError
+from libs.transport.tls import TlsConnection, TLSSetupError
+from pydantic import BaseModel, Field
+
+from local_pki import PKI, NodeSpec
 
 log = logging.getLogger(__name__)
 
@@ -85,7 +85,9 @@ _DETAIL_MAX = 512
 
 
 def _safe_code(code: object) -> str:
-    s = "".join(c for c in str(code) if c.isascii() and (c.isalnum() or c == "_"))[:_CODE_MAX]
+    s = "".join(c for c in str(code) if c.isascii() and (c.isalnum() or c == "_"))[
+        :_CODE_MAX
+    ]
     return s or "INTERNAL"
 
 
@@ -121,7 +123,7 @@ class Err:
 def decode(raw: bytes) -> Ok | Err:
     """The only decoder. Raises TransportSetupError on malformed frames."""
     if not raw:
-        raise TransportSetupError("EMPTY_RESPONSE")
+        raise TLSSetupError("EMPTY_RESPONSE")
     tag, body = raw[0], raw[1:]
 
     if tag == _OK_DOC:
@@ -133,15 +135,15 @@ def decode(raw: bytes) -> Ok | Err:
     if tag == _ERR:
         code_b, sep, detail_b = body.partition(b"\x00")
         if not sep or not code_b:
-            raise TransportSetupError("BAD_RESPONSE", "malformed error frame")
+            raise TLSSetupError("BAD_RESPONSE", "malformed error frame")
         if not all(0x41 <= b <= 0x5A or 0x30 <= b <= 0x39 or b == 0x5F for b in code_b):
-            raise TransportSetupError("BAD_RESPONSE", code_b.hex()[:32])
+            raise TLSSetupError("BAD_RESPONSE", code_b.hex()[:32])
         return Err(
             code_b.decode("ascii"),
             detail_b.decode("utf-8", "replace"),
         )
 
-    raise TransportSetupError("UNKNOWN_STATUS", f"0x{tag:02x}")
+    raise TLSSetupError("UNKNOWN_STATUS", f"0x{tag:02x}")
 
 
 class RemoteError(Exception):
@@ -233,7 +235,7 @@ async def guarded(stream: Stream, *, where: str):
         if exc.code in ("SEND_CLOSED", "RESET", "CONN_CLOSED"):
             return  # peer already knows
         await send_error(stream, exc.code, exc.detail)
-    except (cc.RejectError, cc.EntitlementError, TransportSetupError) as exc:
+    except (cc.RejectError, cc.EntitlementError, TLSSetupError) as exc:
         await send_error(
             stream,
             getattr(exc, "code", type(exc).__name__),
@@ -280,7 +282,9 @@ class ToolRegistry:
         settle_fn: SettleFn = settle or (lambda _result: 0)
         self._tools[key] = (cost_fn, handler, settle_fn)
 
-    def cost_model(self, call: cc.Call, context: cc.ServerContext, verdict: cc.Verdict) -> int:
+    def cost_model(
+        self, call: cc.Call, context: cc.ServerContext, verdict: cc.Verdict
+    ) -> int:
         entry = self._tools.get(call.tool)
         if entry is None:
             raise cc.error(cc.Code.SCOPE_MISMATCH, f"unknown tool {call.tool}")
@@ -315,27 +319,30 @@ class IssuerLimits(BaseModel):
     max_scope: ScopeConfig
 
 
+_HANDLERS = {
+    ENROLL_ENDPOINT: "_handle_enroll",
+    ISSUE_ENDPOINT: "_handle_issue",
+    INVOKE_ENDPOINT: "_handle_invoke",
+}
+
+
 @dataclass
 class Governer:
     node: NodeSpec
     clock: Clock
     governor_key: cc.CapChainKey  # signs tokens
+    issuer: IssuerLimits
     enrollment_key_obj: cc.CapChainKey  # signs receipts (separate)
 
     port: int = 0
     tls: dict[str, bytes] = field(default_factory=dict)
     tasks: list[asyncio.Task] = field(default_factory=list)
-    by_kind: dict[str, asyncio.Queue] = field(default_factory=lambda: defaultdict(asyncio.Queue))
+    by_kind: dict[str, asyncio.Queue] = field(
+        default_factory=lambda: defaultdict(asyncio.Queue)
+    )
     live: list[Transport] = field(default_factory=list)
     issue_audience: frozenset[str] = frozenset()
     issue_budget_micros: int = 1_000_000
-    issuer: IssuerLimits | None = None
-
-    _HANDLERS = {
-        ENROLL_ENDPOINT: "_handle_enroll",
-        ISSUE_ENDPOINT: "_handle_issue",
-        INVOKE_ENDPOINT: "_handle_invoke",
-    }
 
     @property
     def name(self) -> str:
@@ -374,7 +381,7 @@ class Governer:
 
     async def accept(self, transport: Transport, stream: Stream) -> None:
         await self.by_kind[stream.kind].put((transport, stream))
-        name = self._HANDLERS.get(stream.kind)
+        name = _HANDLERS.get(stream.kind)
         if name is None:
             stream.cancel(f"unknown_kind:{stream.kind}")
             return
@@ -591,14 +598,16 @@ class ClientHandle:
             chunks.append(c)
         return b"".join(chunks)
 
-    async def _request(self, kind, payload=b"", token=b"", pop=b"", *, timeout: float = 10.0) -> Ok:
+    async def _request(
+        self, kind, payload=b"", token=b"", pop=b"", *, timeout: float = 10.0
+    ) -> Ok:
         await self.open_stream(kind=kind, payload=payload, token=token, pop=pop)
 
         await self.close_stream()
         raw = await self.bump(timeout)
         try:
             reply = decode(raw)
-        except (TransportSetupError, cc.RejectError) as exc:
+        except (TLSSetupError, cc.RejectError) as exc:
             raise RemoteError(
                 getattr(exc, "code", "BAD_RESPONSE"),
                 getattr(exc, "detail", str(exc)),
@@ -730,7 +739,7 @@ class ClientHandle:
 
         try:
             reply = decode(raw)
-        except (TransportSetupError, cc.RejectError) as exc:
+        except (TLSSetupError, cc.RejectError) as exc:
             raise RemoteError(
                 getattr(exc, "code", "BAD_RESPONSE"),
                 getattr(exc, "detail", str(exc)),
@@ -974,7 +983,9 @@ async def transport_pair(
     server_cfg = server_cfg or TransportConfig()
     client_cfg = client_cfg or TransportConfig()
     governor_key = cc.CapChainKey.generate(agent_id=server_node.spiffe_id)
-    enrollment_key_obj = cc.CapChainKey.generate(agent_id=f"{server_node.spiffe_id}/enrollment")
+    enrollment_key_obj = cc.CapChainKey.generate(
+        agent_id=f"{server_node.spiffe_id}/enrollment"
+    )
 
     replay = cc.InMemoryReplayStore(ttl_seconds=300)
     ledger = cc.InMemoryBudgetLedger()
@@ -1110,7 +1121,7 @@ async def transport_pair(
 async def test_01_enroll(server_node, client_node, gateway_node):
     cfg = TransportConfig(stream_window=4 * 1024)
     async with transport_pair(server_node, client_node, gateway_node) as (
-        b,
+        _b,
         s,
         c,
     ):
@@ -1146,7 +1157,7 @@ async def test_02_issue(server_node, client_node, gateway_node):
 async def test_03_issue_out_of_scope(server_node, client_node, gateway_node):
     cfg = TransportConfig(stream_window=4 * 1024)
     async with transport_pair(server_node, client_node, gateway_node) as (
-        b,
+        _b,
         s,
         c,
     ):
@@ -1161,7 +1172,7 @@ async def test_03_issue_out_of_scope(server_node, client_node, gateway_node):
 async def test_04_issue_not_enrolled(server_node, client_node, gateway_node):
     cfg = TransportConfig(stream_window=4 * 1024)
     async with transport_pair(server_node, client_node, gateway_node) as (
-        b,
+        _b,
         s,
         c,
     ):
@@ -1499,23 +1510,23 @@ async def test_12_wire_codec_rejects_malformed():
             return str(c)
         return str(exc).partition(":")[0]
 
-    with pytest.raises(TransportSetupError) as ei:
+    with pytest.raises(TLSSetupError) as ei:
         decode(b"")
     assert _code(ei.value) == "EMPTY_RESPONSE"
 
-    with pytest.raises(TransportSetupError) as ei:
+    with pytest.raises(TLSSetupError) as ei:
         decode(b"\xffanything")
     assert _code(ei.value) == "UNKNOWN_STATUS"
 
-    with pytest.raises(TransportSetupError) as ei:
+    with pytest.raises(TLSSetupError) as ei:
         decode(b"\x01NO_SCOPE")
     assert _code(ei.value) == "BAD_RESPONSE"
 
-    with pytest.raises(TransportSetupError) as ei:
+    with pytest.raises(TLSSetupError) as ei:
         decode(b"\x01lowercase\x00detail")
     assert _code(ei.value) == "BAD_RESPONSE"
 
-    with pytest.raises(TransportSetupError) as ei:
+    with pytest.raises(TLSSetupError) as ei:
         decode(b"\x01\x00detail")
     assert _code(ei.value) == "BAD_RESPONSE"
 
@@ -1534,25 +1545,29 @@ async def test_14_expired_leaf_blocks_transport(tmp_path):
 
     cfg = TransportConfig(stream_window=4 * 1024)
     async with transport_pair(server_node, client_node, gateway_node) as (
-        b,
+        _b,
         s,
         c,
     ):
         with pytest.raises(
             (
                 ssl.SSLError,
-                TransportSetupError,
+                TLSSetupError,
                 TransportError,
                 ConnectionError,
                 OSError,
             )
         ) as ei:
             async with c.handler(s.port, s.name, cfg) as ch:
-                pytest.fail(f"Transport established with expired leaf; peer={ch.peer_id!r}")
+                pytest.fail(
+                    f"Transport established with expired leaf; peer={ch.peer_id!r}"
+                )
 
         code = getattr(ei.value, "code", None)
         detail = getattr(ei.value, "detail", None)
-        text = " ".join(str(x) for x in (code, detail, ei.value) if x is not None).upper()
+        text = " ".join(
+            str(x) for x in (code, detail, ei.value) if x is not None
+        ).upper()
         assert any(
             kw in text
             for kw in (
@@ -1588,14 +1603,14 @@ async def test_13_expired_ca_blocks_transport(tmp_path):
 
     cfg = TransportConfig(stream_window=4 * 1024)
     async with transport_pair(server_node, client_node, gateway_node) as (
-        b,
+        _b,
         s,
         c,
     ):
         with pytest.raises(
             (
                 ssl.SSLError,
-                TransportSetupError,
+                TLSSetupError,
                 TransportError,
                 ConnectionError,
                 OSError,
@@ -1604,14 +1619,18 @@ async def test_13_expired_ca_blocks_transport(tmp_path):
             async with c.handler(s.port, s.name, cfg) as ch:
                 # Reaching this line means Transport.establish returned a
                 # live transport despite the CA being expired.
-                pytest.fail(f"Transport established with expired CA; peer={ch.peer_id!r}")
+                pytest.fail(
+                    f"Transport established with expired CA; peer={ch.peer_id!r}"
+                )
 
         # Not every failure mode carries structured info on the exception
         # (TransportSetupError used to not, until it gained .code). Check
         # both the code attribute and the message so this works either way.
         code = getattr(ei.value, "code", None)
         detail = getattr(ei.value, "detail", None)
-        text = " ".join(str(x) for x in (code, detail, ei.value) if x is not None).upper()
+        text = " ".join(
+            str(x) for x in (code, detail, ei.value) if x is not None
+        ).upper()
         assert any(
             kw in text
             for kw in (
@@ -1795,7 +1814,9 @@ async def test_19_replay_store_state(server_node, client_node, gateway_node):
             )
 
 
-async def stolen_governor_key_plus_agent_identity(server_node, client_node, gateway_node):
+async def stolen_governor_key_plus_agent_identity(
+    server_node, client_node, gateway_node
+):
     """Expected to PASS today. That pass is the vulnerability."""
     cfg = TransportConfig(stream_window=4 * 1024)
     async with transport_pair(server_node, client_node, gateway_node) as (
@@ -1823,7 +1844,9 @@ async def stolen_governor_key_plus_agent_identity(server_node, client_node, gate
             max_depth=1,
         ).encode()
 
-        async with c.handler(b.port, b.name, cfg) as ch:  # attacker holds node-2's mTLS identity
+        async with c.handler(
+            b.port, b.name, cfg
+        ) as ch:  # attacker holds node-2's mTLS identity
             body = b'{"id": 1}'
             pop = attacker.make_pop(
                 token=forged,
@@ -1844,6 +1867,39 @@ async def stolen_governor_key_plus_agent_identity(server_node, client_node, gate
             )
             result = await ch._raw_invoke(pop, forged, meta, body)
         assert b'"balance": 42' in result
+
+
+async def test_20_stolen_governor_key_attacker_cnf_rejected_v3(
+    server_node, client_node, gateway_node
+):
+    cfg = TransportConfig(stream_window=4 * 1024)
+    async with transport_pair(server_node, client_node, gateway_node) as (
+        b,
+        s,
+        c,
+    ):
+        # Attacker enrolls legitimately (they own client_node identity, so
+        # they get a valid receipt for THEIR key)
+        attacker = cc.CapChainKey.generate(agent_id=client_node.spiffe_id)
+        async with c.handler(s.port, s.name, cfg) as ch:
+            enrolled = await ch.enroll()  # receipt for c.key, not attacker.key
+
+        # Attacker swaps in their own key + uses the cnf from a stolen receipt
+        now = c.clock.now_seconds()
+
+        with pytest.raises(cc.RejectError) as ei:
+            _forge(
+                s,
+                holder=client_node.spiffe_id,
+                cnf=attacker.thumbprint,
+                tools={"payments:read", "payments:write", "payments:delete"},
+                budget=10**12,
+                ttl=86400,
+                now=now,
+                audience=b.spiffe_id,
+                receipt=cc.b64d(enrolled.receipt),
+            )
+        assert ei.value.code == cc.Code.ENROLLMENT_MISMATCH
 
 
 async def test_20_stolen_governor_key_attacker_cnf_rejected_v2(
@@ -1893,7 +1949,7 @@ async def stolen_governor_key_alone_rejected(server_node, client_node, gateway_n
     async with transport_pair(server_node, client_node, gateway_node) as (
         b,
         s,
-        c,
+        _,
     ):
         outsider = Client(server_node, cfg)  # mTLS identity is node-1, not the holder
         forged = cc.mint(
@@ -2015,7 +2071,9 @@ async def _invoke_raw(
     return await ch._raw_invoke(pop, token, meta, body)
 
 
-async def test_20_stolen_governor_key_attacker_cnf_rejected(server_node, client_node, gateway_node):
+async def test_20_stolen_governor_key_attacker_cnf_rejected(
+    server_node, client_node, gateway_node
+):
     cfg = TransportConfig(stream_window=4 * 1024)
     async with transport_pair(server_node, client_node, gateway_node) as (
         b,
@@ -2046,12 +2104,14 @@ async def test_20_stolen_governor_key_attacker_cnf_rejected(server_node, client_
             assert ei.value.code == "CNF_NOT_REGISTERED"
 
 
-async def test_21_outsider_with_governor_identity_rejected(server_node, client_node, gateway_node):
+async def test_21_outsider_with_governor_identity_rejected(
+    server_node, client_node, gateway_node
+):
     cfg = TransportConfig(stream_window=4 * 1024)
     async with transport_pair(server_node, client_node, gateway_node) as (
         b,
         s,
-        c,
+        _,
     ):
         outsider = Client(server_node, cfg)  # TLS identity = node-1
         now = outsider.clock.now_seconds()
@@ -2124,7 +2184,9 @@ async def test_22_registered_holder_overbroad_token_rejected(
             assert ei.value.code == code
 
 
-async def test_23_legit_token_with_other_pop_key_rejected(server_node, client_node, gateway_node):
+async def test_23_legit_token_with_other_pop_key_rejected(
+    server_node, client_node, gateway_node
+):
     """Tests capchain, not the new code. If this fails, the gateway is not
     binding PoP to leaf.cnf, which is a hole regardless of the table."""
     cfg = TransportConfig(stream_window=4 * 1024)
@@ -2213,7 +2275,9 @@ async def test_25_admit_unit():
     t = cc.EntitlementTable({("i", "h"): row})
 
     def chk(d, j, budget, exp=1000):
-        return cc.Checked(key=("i", "h"), digest=d, jti=j, budget=budget, exp=exp, row=row)
+        return cc.Checked(
+            key=("i", "h"), digest=d, jti=j, budget=budget, exp=exp, row=row
+        )
 
     def code(c, now=0):
         with pytest.raises(cc.EntitlementError) as ei:

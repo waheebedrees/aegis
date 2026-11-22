@@ -10,7 +10,6 @@ from .identity import (
 )
 
 __all__ = [
-    "bootstrap",
     "Bootstrap",
     "IdentityError",
     "IdentityService",
@@ -18,4 +17,5 @@ __all__ = [
     "SSLContextHolder",
     "SVIDMaterial",
     "SVIDWatcher",
+    "bootstrap",
 ]

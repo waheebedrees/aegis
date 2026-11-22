@@ -1,9 +1,8 @@
 import asyncio
 
-import pytest
-
 import libs.capchain.capchain as cc
 import libs.capchain.gateway as gw
+import pytest
 from libs.capchain.checkpoint import (
     InMemoryReplayStore,
 )
@@ -22,7 +21,9 @@ async def test_fixes():
     assert replay_store is not None, "replay is None"
     assert isinstance(replay_store, InMemoryReplayStore)
     assert replay_store is g._replay
-    print("[PASS] Gateway.replay successfully returns self._replay without RecursionError!")
+    print(
+        "[PASS] Gateway.replay successfully returns self._replay without RecursionError!"
+    )
 
     print("\n=== Testing Fix 2: GatewayConfig mutable defaults ===")
     cfg1 = gw.GatewayConfig(agent_id="gw1", roots=roots, policy=policy)
@@ -30,8 +31,12 @@ async def test_fixes():
 
     assert cfg1.ledger is not cfg2.ledger, "Ledgers should be distinct instances"
     assert cfg1.replay is not cfg2.replay, "ReplayStores should be distinct instances"
-    assert cfg1.revocation is not cfg2.revocation, "RevocationStores should be distinct instances"
-    assert cfg1.evidence is not cfg2.evidence, "EvidenceLogs should be distinct instances"
+    assert cfg1.revocation is not cfg2.revocation, (
+        "RevocationStores should be distinct instances"
+    )
+    assert cfg1.evidence is not cfg2.evidence, (
+        "EvidenceLogs should be distinct instances"
+    )
 
     print("\n=== Testing Fix 3: Permit.execute async inspection ===")
 

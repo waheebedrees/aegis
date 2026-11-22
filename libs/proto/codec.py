@@ -15,21 +15,20 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
-from libs.proto.status import ProtocolError, Status
-
+from libs.proto.errors import ProtocolError, Status
 
 __all__ = [
-    "OCTET_STREAM",
-    "JSON",
     "CBOR",
-    "CodecLimits",
-    "Codec",
-    "RawCodec",
-    "JsonCodec",
-    "CborCodec",
-    "CodecRegistry",
-    "default_codecs",
     "DEFAULT_CODECS",
+    "JSON",
+    "OCTET_STREAM",
+    "CborCodec",
+    "Codec",
+    "CodecLimits",
+    "CodecRegistry",
+    "JsonCodec",
+    "RawCodec",
+    "default_codecs",
 ]
 
 _U8 = struct.Struct(">B")
@@ -60,11 +59,20 @@ class CodecLimits:
     allow_int_keys: bool = True
 
     def __post_init__(self) -> None:
-        if type(self.max_bytes) is not int or not 1 <= self.max_bytes <= _MAX_HARD_BYTES:
+        if (
+            type(self.max_bytes) is not int
+            or not 1 <= self.max_bytes <= _MAX_HARD_BYTES
+        ):
             raise ValueError("max_bytes out of bounds")
-        if type(self.max_depth) is not int or not 1 <= self.max_depth <= _MAX_HARD_DEPTH:
+        if (
+            type(self.max_depth) is not int
+            or not 1 <= self.max_depth <= _MAX_HARD_DEPTH
+        ):
             raise ValueError("max_depth out of bounds")
-        if type(self.max_items) is not int or not 1 <= self.max_items <= _MAX_HARD_ITEMS:
+        if (
+            type(self.max_items) is not int
+            or not 1 <= self.max_items <= _MAX_HARD_ITEMS
+        ):
             raise ValueError("max_items out of bounds")
 
 
@@ -135,7 +143,9 @@ def _check_json_depth(text: str, max_depth: int) -> None:
             elif ch in "[{":
                 depth += 1
                 if depth > max_depth:
-                    raise ProtocolError(Status.OUT_OF_RANGE, f"json depth {depth} > {max_depth}")
+                    raise ProtocolError(
+                        Status.OUT_OF_RANGE, f"json depth {depth} > {max_depth}"
+                    )
             elif ch in "]}":
                 depth -= 1
                 if depth < 0:
@@ -144,7 +154,9 @@ def _check_json_depth(text: str, max_depth: int) -> None:
         raise ProtocolError(Status.MALFORMED, "unbalanced json")
 
 
-def _validate_json_tree(value: Any, *, limits: CodecLimits, depth: int, counter: list[int]) -> None:
+def _validate_json_tree(
+    value: Any, *, limits: CodecLimits, depth: int, counter: list[int]
+) -> None:
     t = type(value)
     if value is None or t is bool or t is str:
         return
@@ -236,7 +248,9 @@ class JsonCodec:
             return out
 
         try:
-            obj = json.loads(text, parse_constant=_reject_const, object_pairs_hook=_no_dup)
+            obj = json.loads(
+                text, parse_constant=_reject_const, object_pairs_hook=_no_dup
+            )
         except ProtocolError:
             raise
         except json.JSONDecodeError:
@@ -349,7 +363,9 @@ class CborCodec:
                     else:
                         ek = _pack_head(1, -1 - k)
                 else:
-                    raise ProtocolError(Status.INVALID_ARGUMENT, f"cbor key {type(k).__name__}")
+                    raise ProtocolError(
+                        Status.INVALID_ARGUMENT, f"cbor key {type(k).__name__}"
+                    )
                 if ek in seen:
                     raise ProtocolError(Status.INVALID_ARGUMENT, "cbor dup key")
                 seen.add(ek)
@@ -361,8 +377,6 @@ class CborCodec:
                 self._enc(val, out, depth=depth + 1, counter=counter)
             return
         raise ProtocolError(Status.INVALID_ARGUMENT, f"cbor cannot encode {t.__name__}")
-
-    # ── decode ───────────────────────────────────────────────────────────
 
     def decode(self, data: bytes, schema_id: str = "") -> Any:
         if type(data) is not bytes:
@@ -400,7 +414,9 @@ class CborCodec:
             raise ProtocolError(Status.MALFORMED, "cbor indefinite")
         raise ProtocolError(Status.MALFORMED, f"cbor reserved ai={ai}")
 
-    def _dec(self, data: bytes, off: int, *, depth: int, counter: list[int]) -> tuple[Any, int]:
+    def _dec(
+        self, data: bytes, off: int, *, depth: int, counter: list[int]
+    ) -> tuple[Any, int]:
         n = len(data)
         if off >= n:
             raise ProtocolError(Status.MALFORMED, "cbor truncated")
@@ -543,7 +559,9 @@ class CodecRegistry:
     def require(self, content_type: str) -> Codec:
         c = self._by_ct.get(content_type)
         if c is None:
-            raise ProtocolError(Status.UNSUPPORTED_MEDIA, f"no codec for {content_type!r}"[:80])
+            raise ProtocolError(
+                Status.UNSUPPORTED_MEDIA, f"no codec for {content_type!r}"[:80]
+            )
         return c
 
     def content_types(self) -> tuple[str, ...]:

@@ -12,20 +12,13 @@ from libs.proto.channel import (
     open_channel,
 )
 from libs.proto.codec import (
+    CBOR,
     DEFAULT_CODECS,
+    JSON,
+    OCTET_STREAM,
     Codec,
     JsonCodec,
     RawCodec,
-    JSON,
-    CBOR,
-    OCTET_STREAM,
-)
-from libs.proto.hello import (
-    HELLO_REGISTRY,
-    ChannelHello,
-    HelloTag,
-    Mode,
-    MAX_HELLO_BYTES,
 )
 from libs.proto.envelope import (
     MAX_ENVELOPE_BYTES,
@@ -40,14 +33,7 @@ from libs.proto.envelope import (
     encode_envelope,
     make_end_headers,
 )
-from libs.proto.fragment import (
-    DEFAULT_MAX_FRAGMENTS,
-    DEFAULT_MAX_MESSAGE_BYTES,
-    Fragmenter,
-    Message,
-    Reassembler,
-)
-from libs.proto.status import (
+from libs.proto.errors import (
     IDEMPOTENT_ONLY_RETRY,
     RETRYABLE,
     ChannelError,
@@ -55,74 +41,87 @@ from libs.proto.status import (
     RemoteError,
     Status,
     malformed,
-    map_stream_error,
+    to_channel_error,
+)
+from libs.proto.fragment import (
+    DEFAULT_MAX_FRAGMENTS,
+    DEFAULT_MAX_MESSAGE_BYTES,
+    Fragmenter,
+    Message,
+    Reassembler,
 )
 from libs.proto.headers import HeaderRegistry, HeaderSpec
-
+from libs.proto.hello import (
+    HELLO_REGISTRY,
+    MAX_HELLO_BYTES,
+    ChannelHello,
+    HelloTag,
+    Mode,
+)
 from libs.proto.tlv import (
     TLV_CRITICAL,
+    MsgType,
     TLVEntry,
     decode_tlvs,
     encode_tlvs,
-    MsgType,
     make_tlv,
 )
 
 __all__ = [
-    # status
-    "Status",
-    "RETRYABLE",
-    "IDEMPOTENT_ONLY_RETRY",
+    "CBOR",
     "DEFAULT_CODECS",
-    "ChannelError",
-    "ProtocolError",
-    "RemoteError",
-    "malformed",
-    "map_stream_error",
-    # tlv
-    "TLVEntry",
-    "TLV_CRITICAL",
-    "HeaderSpec",
-    "HeaderRegistry",
-    "make_tlv",
-    "encode_tlvs",
-    "decode_tlvs",
-    # codec
-    "Codec",
-    "JsonCodec",
-    "RawCodec",
-    # hello
-    "Mode",
-    "HelloTag",
-    "ChannelHello",
+    "DEFAULT_MAX_FRAGMENTS",
+    "DEFAULT_MAX_MESSAGE_BYTES",
     "HELLO_REGISTRY",
-    "MAX_HELLO_BYTES",
-    # envelope
-    "MsgType",
-    "MsgFlag",
-    "HeaderTag",
-    "MESSAGE_REGISTRY",
-    "Envelope",
-    "encode_envelope",
-    "decode_envelope",
-    "EndFrame",
-    "make_end_headers",
-    "PREFIX_LEN",
+    "IDEMPOTENT_ONLY_RETRY",
+    "JSON",
     "MAX_ENVELOPE_BYTES",
     "MAX_HDR_BYTES",
-    # fragment
-    "Fragmenter",
-    "Reassembler",
-    "Message",
-    "DEFAULT_MAX_MESSAGE_BYTES",
-    "DEFAULT_MAX_FRAGMENTS",
+    "MAX_HELLO_BYTES",
+    "MESSAGE_REGISTRY",
+    "OCTET_STREAM",
+    "PREFIX_LEN",
+    "RETRYABLE",
+    "TLV_CRITICAL",
+    "ByteStream",
     # channel
     "Channel",
     "ChannelConfig",
-    "ByteStream",
-    "open_channel",
+    "ChannelError",
+    "ChannelHello",
+    # codec
+    "Codec",
+    "EndFrame",
+    "Envelope",
+    # fragment
+    "Fragmenter",
+    "HeaderRegistry",
+    "HeaderSpec",
+    "HeaderTag",
+    "HelloTag",
+    "JsonCodec",
+    "Message",
+    # hello
+    "Mode",
+    "MsgFlag",
+    # envelope
+    "MsgType",
+    "ProtocolError",
+    "RawCodec",
+    "Reassembler",
+    "RemoteError",
+    # status
+    "Status",
+    # tlv
+    "TLVEntry",
     "accept_channel",
-    "JSON",
-    "CBOR",
-    "OCTET_STREAM",
+    "decode_envelope",
+    "decode_tlvs",
+    "encode_envelope",
+    "encode_tlvs",
+    "make_end_headers",
+    "make_tlv",
+    "malformed",
+    "open_channel",
+    "to_channel_error",
 ]

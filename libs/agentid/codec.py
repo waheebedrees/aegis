@@ -20,14 +20,14 @@ from typing import (
 )
 
 __all__ = [
-    "CodecError",
-    "encode",
-    "decode",
-    "schema_digest",
-    "MAX_STR",
     "MAX_BYTES",
-    "MAX_TUPLE",
     "MAX_NESTING",
+    "MAX_STR",
+    "MAX_TUPLE",
+    "CodecError",
+    "decode",
+    "encode",
+    "schema_digest",
 ]
 
 MAX_STR = 64 * 1024

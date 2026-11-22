@@ -1,18 +1,16 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 import struct
+from collections.abc import Iterable
+from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Callable, Iterable, Optional
 
-
-from libs.proto.status import ProtocolError, Status, malformed, error
-from libs.proto.tlv import TLVEntry, TLV_NONE, TLV_CRITICAL
-
+from libs.proto.errors import Status, error, malformed
+from libs.proto.tlv import TLV_CRITICAL, TLV_NONE, TLVEntry
 
 __all__ = [
-    "HeaderSpec",
     "HeaderRegistry",
+    "HeaderSpec",
 ]
 
 _TLV = struct.Struct(">HBH")

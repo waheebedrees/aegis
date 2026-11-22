@@ -22,30 +22,29 @@ from dataclasses import dataclass, field
 from enum import IntEnum
 from types import MappingProxyType
 
-from libs.proto.status import (
+from libs.proto.errors import (
     ProtocolError,
     Status,
+    error,
     malformed,
     status_from_wire,
-    error,
 )
-from libs.proto.tlv import TLVEntry, MsgType
 from libs.proto.headers import HeaderRegistry, HeaderSpec
-
+from libs.proto.tlv import MsgType, TLVEntry
 
 __all__ = [
-    "MsgType",
-    "MsgFlag",
-    "HeaderTag",
-    "MESSAGE_REGISTRY",
-    "Envelope",
-    "encode_envelope",
-    "decode_envelope",
-    "EndFrame",
-    "make_end_headers",
-    "PREFIX_LEN",
     "MAX_ENVELOPE_BYTES",
     "MAX_HDR_BYTES",
+    "MESSAGE_REGISTRY",
+    "PREFIX_LEN",
+    "EndFrame",
+    "Envelope",
+    "HeaderTag",
+    "MsgFlag",
+    "MsgType",
+    "decode_envelope",
+    "encode_envelope",
+    "make_end_headers",
 ]
 
 _PREFIX = struct.Struct(">BBHH")
@@ -106,7 +105,9 @@ MESSAGE_REGISTRY = HeaderRegistry(
             4,
             contexts=frozenset((int(MsgType.ERROR),)),
         ),
-        HeaderSpec(HeaderTag.DETAIL, 1, 1024, contexts=frozenset((int(MsgType.ERROR),))),
+        HeaderSpec(
+            HeaderTag.DETAIL, 1, 1024, contexts=frozenset((int(MsgType.ERROR),))
+        ),
     )
 )
 
@@ -146,7 +147,9 @@ class Envelope:
             raise error(Status.MALFORMED, "terminal without STATUS")
         return status_from_wire(struct.unpack(">H", raw)[0])
 
-    def _validate(self, *, inbound: bool, known_app: frozenset[int] = frozenset()) -> None:
+    def _validate(
+        self, *, inbound: bool, known_app: frozenset[int] = frozenset()
+    ) -> None:
         bad = Status.MALFORMED if inbound else Status.INVALID_ARGUMENT
         if self.type in (MsgType.CONTROL, MsgType.CREDIT):
             raise error(
@@ -174,7 +177,11 @@ def encode_envelope(
         if env.headers
         else b""
     )
-    body = _PREFIX.pack(ENVELOPE_VERSION, int(env.type), env.flags, len(hdr)) + hdr + env.payload
+    body = (
+        _PREFIX.pack(ENVELOPE_VERSION, int(env.type), env.flags, len(hdr))
+        + hdr
+        + env.payload
+    )
     if len(body) > MAX_ENVELOPE_BYTES:
         raise ProtocolError(Status.OUT_OF_RANGE, f"envelope {len(body)}B")
     return body
@@ -238,7 +245,9 @@ def make_end_headers(
             fields.append(TLVEntry(int(tag), value))
     fields.append(TLVEntry(HeaderTag.STATUS, _U16.pack(int(status)), True))
     if message:
-        safe = "".join(c if 0x20 <= ord(c) <= 0x7E else "_" for c in message[:MAX_ERROR_MSG_LEN])
+        safe = "".join(
+            c if 0x20 <= ord(c) <= 0x7E else "_" for c in message[:MAX_ERROR_MSG_LEN]
+        )
         fields.append(TLVEntry(HeaderTag.MESSAGE, safe.encode("ascii")))
     if retry_after_ms:
         if not 1 <= retry_after_ms <= 0xFFFFFFFF:

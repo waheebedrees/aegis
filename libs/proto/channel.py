@@ -9,22 +9,28 @@ mode contract, §3.4 for backpressure (byte-level only in M1).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import Any, NoReturn, Optional, Protocol, runtime_checkable
-from libs.proto.tlv import TLVEntry
-from libs.proto.codec import Codec
-from libs.proto.hello import Mode, ChannelHello
+from typing import Any, NoReturn, Protocol, runtime_checkable
 
+from libs.proto.codec import Codec
 from libs.proto.envelope import (
     EndFrame,
     Envelope,
-    MsgType,
     HeaderTag,
+    MsgType,
     decode_envelope,
     encode_envelope,
     make_end_headers,
+)
+from libs.proto.errors import (
+    ChannelError,
+    ProtocolError,
+    RemoteError,
+    Status,
+    to_channel_error,
 )
 from libs.proto.fragment import (
     DEFAULT_MAX_FRAGMENTS,
@@ -33,22 +39,16 @@ from libs.proto.fragment import (
     Message,
     Reassembler,
 )
-from libs.proto.status import (
-    ChannelError,
-    ProtocolError,
-    RemoteError,
-    Status,
-    malformed,
-    map_exception,
-)
+from libs.proto.hello import ChannelHello, Mode
+from libs.proto.tlv import TLVEntry
 from libs.transport.stream_session import StreamError, Transport
 
 __all__ = [
     "ByteStream",
     "Channel",
     "ChannelConfig",
-    "open_channel",
     "accept_channel",
+    "open_channel",
 ]
 
 
@@ -127,7 +127,7 @@ def _mode_limits(mode: Mode, role: str) -> tuple[int | None, int | None]:
     }[mode]
 
 
-def _deadline_from(hello: ChannelHello) -> Optional[float]:
+def _deadline_from(hello: ChannelHello) -> float | None:
     return time.monotonic() + hello.deadline_ms / 1000.0 if hello.deadline_ms else None
 
 
@@ -135,27 +135,27 @@ class Channel:
     """One channel. Thread-safe for concurrent send/recv across tasks."""
 
     __slots__ = (
-        "_stream",
-        "_hello",
         "_codec",
-        "_role",
         "_config",
         "_deadline",
-        "_send_limit",
-        "_recv_limit",
-        "_send_count",
-        "_recv_count",
-        "_local_ended",
-        "_remote_ended",
-        "_pending_terminal",
-        "_terminal_error",
         "_fragmenter",
-        "_reassembler",
-        "_send_lock",
-        "_recv_lock",
-        "_send_schema",
-        "_recv_schema",
+        "_hello",
+        "_local_ended",
         "_peer_trailers",
+        "_pending_terminal",
+        "_reassembler",
+        "_recv_count",
+        "_recv_limit",
+        "_recv_lock",
+        "_recv_schema",
+        "_remote_ended",
+        "_role",
+        "_send_count",
+        "_send_limit",
+        "_send_lock",
+        "_send_schema",
+        "_stream",
+        "_terminal_error",
     )
 
     def __init__(
@@ -267,10 +267,8 @@ class Channel:
             self._terminal_error = error
         self._local_ended = True
         self._remote_ended = True
-        try:
+        with contextlib.suppress(Exception):
             self._stream.cancel(error.status.name.lower()[:64])
-        except Exception:
-            pass
         raise error
 
     @classmethod
@@ -292,7 +290,7 @@ class Channel:
             payload = hello.encode()
             st = await transport.open_stream(kind, payload, token=token, pop=pop)
         except StreamError as exc:
-            raise map_exception(exc) from None
+            raise to_channel_error(exc) from None
         return Channel(
             st,
             hello,
@@ -318,7 +316,7 @@ class Channel:
         except ChannelError:
             raise
         except Exception as exc:
-            mapped = map_exception(exc)
+            mapped = to_channel_error(exc)
             self._terminal_error = mapped
             self._local_ended = True
             self._remote_ended = True
@@ -432,7 +430,9 @@ class Channel:
             if self._pending_terminal is not None:
                 tail = await self._stream.recv(timeout=self._eff_timeout(user_timeout))
                 if tail is not None:
-                    self._abort(ProtocolError(Status.MALFORMED, "data after terminal envelope"))
+                    self._abort(
+                        ProtocolError(Status.MALFORMED, "data after terminal envelope")
+                    )
                 status, message, retry, detail, trailers = (
                     self._pending_terminal
                 )  # ← include trailers
@@ -455,7 +455,7 @@ class Channel:
             except ChannelError:
                 raise
             except Exception as exc:
-                mapped = map_exception(exc)
+                mapped = to_channel_error(exc)
                 if mapped.status is Status.DEADLINE_EXCEEDED and (
                     self._deadline is None or time.monotonic() < self._deadline
                 ):
@@ -463,14 +463,20 @@ class Channel:
                 self._abort(mapped)
 
             if raw is None:
-                self._abort(ProtocolError(Status.MALFORMED, "transport FIN without END/ERROR"))
+                self._abort(
+                    ProtocolError(Status.MALFORMED, "transport FIN without END/ERROR")
+                )
+                return
 
             try:
                 env = decode_envelope(raw)
             except ProtocolError as exc:
                 self._abort(exc)
             if env.type is MsgType.DATA:
-                if self._recv_limit is not None and self._recv_count >= self._recv_limit:
+                if (
+                    self._recv_limit is not None
+                    and self._recv_count >= self._recv_limit
+                ):
                     self._abort(
                         ProtocolError(
                             Status.MALFORMED,
@@ -491,7 +497,11 @@ class Channel:
                     ef = EndFrame.parse(env.type is MsgType.ERROR, env.headers)
                 except ProtocolError as exc:
                     self._abort(exc)
-                if ef.status is Status.OK and self._recv_limit == 1 and self._recv_count != 1:
+                if (
+                    ef.status is Status.OK
+                    and self._recv_limit == 1
+                    and self._recv_count != 1
+                ):
                     self._abort(
                         ProtocolError(
                             Status.MALFORMED,
@@ -591,10 +601,8 @@ class Channel:
             await self._send_envelope(env, fin=True, timeout=timeout)
 
     def cancel(self, reason: str = "cancelled") -> None:
-        try:
+        with contextlib.suppress(Exception):
             self._stream.cancel(reason[:64])
-        except Exception:
-            pass
         self._local_ended = True
         self._remote_ended = True
 
@@ -603,20 +611,16 @@ class Channel:
         if self._local_ended and self._remote_ended:
             return
         if not self._local_ended and self._terminal_error is None:
-            try:
+            with contextlib.suppress(Exception):
                 await self.end(Status.OK)
-            except Exception:
-                pass
         if not self._remote_ended and self._terminal_error is None:
-            try:
-                await self._drain_terminal(total_timeout=self._config.terminal_fin_timeout)
-            except Exception:
-                pass
+            with contextlib.suppress(Exception):
+                await self._drain_terminal(
+                    total_timeout=self._config.terminal_fin_timeout
+                )
         if not self._local_ended or not self._remote_ended:
-            try:
+            with contextlib.suppress(Exception):
                 self._stream.cancel("closed")
-            except Exception:
-                pass
 
     async def _drain_terminal(self, *, total_timeout: float) -> None:
         if self._recv_lock.locked():
@@ -695,10 +699,8 @@ async def accept_channel(
     try:
         hello = ChannelHello.decode(stream.open_payload)
     except ProtocolError:
-        try:
+        with contextlib.suppress(Exception):
             stream.cancel("bad_hello")
-        except Exception:
-            pass
         raise
     return Channel(
         stream,

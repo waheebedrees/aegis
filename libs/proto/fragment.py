@@ -22,16 +22,16 @@ from libs.proto.envelope import (
     MsgFlag,
     MsgType,
 )
-from libs.proto.status import ProtocolError, Status, malformed
+from libs.proto.errors import ProtocolError, Status, malformed
 from libs.proto.tlv import TLVEntry
 
 __all__ = [
-    "Message",
-    "Fragmenter",
-    "Reassembler",
-    "DEFAULT_MAX_MESSAGE_BYTES",
     "DEFAULT_MAX_FRAGMENTS",
+    "DEFAULT_MAX_MESSAGE_BYTES",
     "HARD_MAX_MESSAGE_BYTES",
+    "Fragmenter",
+    "Message",
+    "Reassembler",
 ]
 
 DEFAULT_MAX_MESSAGE_BYTES = 4 * 1024 * 1024
@@ -105,12 +105,12 @@ class Reassembler:
     """At most one logical message under construction per instance."""
 
     __slots__ = (
-        "max_message_bytes",
-        "max_fragments",
         "_buf",
-        "_headers",
         "_count",
+        "_headers",
         "_poisoned",
+        "max_fragments",
+        "max_message_bytes",
     )
 
     def __init__(

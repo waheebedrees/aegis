@@ -294,7 +294,7 @@ class Permit:
         elif inspect.iscoroutinefunction(fn):
             result = await fn()
         elif callable(fn):
-            if inspect.iscoroutinefunction(getattr(fn, "__call__", None)):
+            if inspect.iscoroutinefunction(callable(fn)):
                 result = await cast(Awaitable[T], fn())
             else:
                 result = await asyncio.to_thread(fn)
@@ -303,7 +303,9 @@ class Permit:
         elif inspect.isawaitable(fn):
             result = await fn
         else:
-            raise TypeError(f"execute expects a callable or awaitable, got {type(fn).__name__}")
+            raise TypeError(
+                f"execute expects a callable or awaitable, got {type(fn).__name__}"
+            )
 
         cost = settle(result)
         if inspect.iscoroutine(cost) or inspect.isawaitable(cost):

@@ -4,7 +4,6 @@ import asyncio
 import time
 
 import pytest
-
 from libs.proto import (
     Channel,
     ChannelConfig,
@@ -13,10 +12,10 @@ from libs.proto import (
     open_channel,
 )
 from libs.proto.channel import EOF
-from libs.proto.hello import ChannelHello, Mode
 from libs.proto.envelope import MsgType
+from libs.proto.errors import ProtocolError, RemoteError, Status
 from libs.proto.fragment import DEFAULT_MAX_FRAGMENTS
-from libs.proto.status import ProtocolError, RemoteError, Status
+from libs.proto.hello import ChannelHello, Mode
 
 
 class FakeByteStream:
@@ -53,7 +52,9 @@ class FakeByteStream:
     def open_payload(self, value: bytes) -> None:
         self._open_payload = value
 
-    async def send(self, data: bytes, *, fin: bool = False, timeout: float | None = None) -> None:
+    async def send(
+        self, data: bytes, *, fin: bool = False, timeout: float | None = None
+    ) -> None:
         if self._cancelled:
             raise ConnectionResetError("cancelled")
         if self._sent_fin:
@@ -124,7 +125,7 @@ class TestConstructor:
     def test_rejects_non_hello(self):
         s = FakeByteStream()
         with pytest.raises(TypeError):
-            Channel(s, object(), RawCodec(), role="initiator")
+            Channel(s, object(), RawCodec(), role="initiator")  # type: ignore
 
     @pytest.mark.parametrize(
         "bad_cfg",
@@ -174,7 +175,7 @@ class TestConstructor:
 class TestModeLimits:
     @pytest.mark.asyncio
     async def test_unary_initiator_sends_once(self):
-        ini, acc, _, _ = make_pair(Mode.UNARY)
+        ini, _acc, _, _ = make_pair(Mode.UNARY)
         await ini.send(b"one")
         with pytest.raises(ProtocolError) as exc:
             await ini.send(b"two")
@@ -182,7 +183,7 @@ class TestModeLimits:
 
     @pytest.mark.asyncio
     async def test_unary_acceptor_sends_once(self):
-        ini, acc, _, _ = make_pair(Mode.UNARY)
+        _ini, acc, _, _ = make_pair(Mode.UNARY)
         await acc.send(b"one")
         with pytest.raises(ProtocolError) as exc:
             await acc.send(b"two")
@@ -190,7 +191,7 @@ class TestModeLimits:
 
     @pytest.mark.asyncio
     async def test_client_stream_acceptor_sends_once(self):
-        ini, acc, _, _ = make_pair(Mode.CLIENT_STREAM)
+        _ini, acc, _, _ = make_pair(Mode.CLIENT_STREAM)
         await acc.send(b"resp")
         with pytest.raises(ProtocolError) as exc:
             await acc.send(b"resp2")
@@ -198,7 +199,7 @@ class TestModeLimits:
 
     @pytest.mark.asyncio
     async def test_server_stream_initiator_sends_once(self):
-        ini, acc, _, _ = make_pair(Mode.SERVER_STREAM)
+        ini, _acc, _, _ = make_pair(Mode.SERVER_STREAM)
         await ini.send(b"req")
         with pytest.raises(ProtocolError) as exc:
             await ini.send(b"req2")
@@ -206,7 +207,7 @@ class TestModeLimits:
 
     @pytest.mark.asyncio
     async def test_datagram_acceptor_cannot_send(self):
-        ini, acc, _, _ = make_pair(Mode.DATAGRAM)
+        _ini, acc, _, _ = make_pair(Mode.DATAGRAM)
         with pytest.raises(ProtocolError) as exc:
             await acc.send(b"nope")
         assert exc.value.status is Status.FAILED_PRECONDITION
@@ -214,7 +215,7 @@ class TestModeLimits:
 
     @pytest.mark.asyncio
     async def test_datagram_initiator_multiple_sends_allowed(self):
-        ini, acc, _, _ = make_pair(Mode.DATAGRAM)
+        ini, _acc, _, _ = make_pair(Mode.DATAGRAM)
         await ini.send(b"a")
         await ini.send(b"b")
         await ini.send(b"c")
@@ -251,7 +252,7 @@ class TestSendRecvBasics:
 
     @pytest.mark.asyncio
     async def test_send_after_local_end_raises(self):
-        ini, acc, _, _ = make_pair(Mode.UNARY)
+        ini, _acc, _, _ = make_pair(Mode.UNARY)
         await ini.send(b"x", end=True)
         with pytest.raises(ProtocolError) as exc:
             await ini.send(b"y")
@@ -308,7 +309,7 @@ class TestSendRecvBasics:
 class TestEndSemantics:
     @pytest.mark.asyncio
     async def test_end_ok_unary_requires_exact_sends(self):
-        ini, acc, _, _ = make_pair(Mode.UNARY)
+        ini, _acc, _, _ = make_pair(Mode.UNARY)
         with pytest.raises(ProtocolError) as exc:
             await ini.end(Status.OK)
         assert exc.value.status is Status.FAILED_PRECONDITION
@@ -316,7 +317,7 @@ class TestEndSemantics:
 
     @pytest.mark.asyncio
     async def test_end_ok_after_one_send_succeeds(self):
-        ini, acc, _, _ = make_pair(Mode.UNARY)
+        ini, _acc, _, _ = make_pair(Mode.UNARY)
         await ini.send(b"x")
         await ini.end(Status.OK)  # must not raise
         assert ini.send_closed
@@ -332,20 +333,20 @@ class TestEndSemantics:
 
     @pytest.mark.asyncio
     async def test_end_with_error_status_still_allowed(self):
-        ini, acc, _, _ = make_pair(Mode.UNARY)
+        ini, _acc, _, _ = make_pair(Mode.UNARY)
         await ini.end(Status.CANCELLED, "gave up")
         assert ini.send_closed
 
     @pytest.mark.asyncio
     async def test_end_twice_is_noop(self):
-        ini, acc, _, _ = make_pair(Mode.BIDI)
+        ini, _acc, _, _ = make_pair(Mode.BIDI)
         await ini.end(Status.OK)
         await ini.end(Status.OK)  # second call no-op
         assert ini.send_closed
 
     @pytest.mark.asyncio
     async def test_fail_ok_status_rejected(self):
-        ini, acc, _, _ = make_pair(Mode.UNARY)
+        ini, _acc, _, _ = make_pair(Mode.UNARY)
         with pytest.raises(ProtocolError) as exc:
             await ini.fail(Status.OK)
         assert exc.value.status is Status.INVALID_ARGUMENT
@@ -380,7 +381,7 @@ class TestDeadline:
     @pytest.mark.asyncio
     async def test_expired_deadline_aborts_send(self):
         deadline = time.monotonic() - 1.0
-        ini, acc, _, _ = make_pair(Mode.UNARY, deadline_at_ini=deadline)
+        ini, _acc, _, _ = make_pair(Mode.UNARY, deadline_at_ini=deadline)
         with pytest.raises(ProtocolError) as exc:
             await ini.send(b"x")
         assert exc.value.status is Status.DEADLINE_EXCEEDED
@@ -388,7 +389,7 @@ class TestDeadline:
     @pytest.mark.asyncio
     async def test_expired_deadline_aborts_recv(self):
         deadline = time.monotonic() - 1.0
-        ini, acc, _, _ = make_pair(Mode.UNARY, deadline_at_acc=deadline)
+        _ini, acc, _, _ = make_pair(Mode.UNARY, deadline_at_acc=deadline)
         with pytest.raises(ProtocolError) as exc:
             await acc.recv()
         assert exc.value.status is Status.DEADLINE_EXCEEDED
@@ -396,7 +397,7 @@ class TestDeadline:
     @pytest.mark.asyncio
     async def test_remaining_s_decreases(self):
         deadline = time.monotonic() + 5.0
-        ini, acc, _, _ = make_pair(Mode.UNARY, deadline_at_ini=deadline)
+        ini, _acc, _, _ = make_pair(Mode.UNARY, deadline_at_ini=deadline)
         r1 = ini.remaining_s()
         await asyncio.sleep(0.01)
         r2 = ini.remaining_s()
@@ -405,12 +406,12 @@ class TestDeadline:
 
     @pytest.mark.asyncio
     async def test_remaining_s_none_when_unset(self):
-        ini, acc, _, _ = make_pair(Mode.UNARY)
+        ini, _acc, _, _ = make_pair(Mode.UNARY)
         assert ini.remaining_s() is None
 
     @pytest.mark.asyncio
     async def test_user_timeout_shorter_than_deadline_raises_deadline(self):
-        ini, acc, _, _ = make_pair(Mode.UNARY)
+        _ini, acc, _, _ = make_pair(Mode.UNARY)
         with pytest.raises(ProtocolError) as exc:
             await acc.recv(timeout=0.01)
         assert exc.value.status is Status.DEADLINE_EXCEEDED
@@ -421,7 +422,7 @@ class TestDeadline:
 class TestCancel:
     @pytest.mark.asyncio
     async def test_cancel_closes_both_sides(self):
-        ini, acc, s_ini, _ = make_pair(Mode.BIDI)
+        ini, _acc, s_ini, _ = make_pair(Mode.BIDI)
         ini.cancel("user")
         assert ini.send_closed
         assert ini.recv_closed
@@ -429,7 +430,7 @@ class TestCancel:
 
     @pytest.mark.asyncio
     async def test_send_after_cancel_raises_cancelled(self):
-        ini, acc, _, _ = make_pair(Mode.UNARY)
+        ini, _acc, _, _ = make_pair(Mode.UNARY)
         ini.cancel()
         with pytest.raises(ProtocolError) as exc:
             await ini.send(b"x")
@@ -437,7 +438,7 @@ class TestCancel:
 
     @pytest.mark.asyncio
     async def test_cancel_is_idempotent(self):
-        ini, acc, _, _ = make_pair(Mode.BIDI)
+        ini, _acc, _, _ = make_pair(Mode.BIDI)
         ini.cancel()
         ini.cancel()  # must not raise
 
@@ -457,14 +458,14 @@ class TestAclose:
 
     @pytest.mark.asyncio
     async def test_aclose_ends_open_send_side(self):
-        ini, acc, _, _ = make_pair(Mode.SERVER_STREAM)
+        ini, _acc, _, _ = make_pair(Mode.SERVER_STREAM)
         # server_stream ini sends once then aclose() should cleanly end
         await ini.send(b"x")
         await ini.aclose()
 
     @pytest.mark.asyncio
     async def test_async_context_manager_clean_exit(self):
-        ini, acc, _, _ = make_pair(Mode.UNARY)
+        ini, _acc, _, _ = make_pair(Mode.UNARY)
         async with ini:
             await ini.send(b"x", end=True)
         # context manager exit called aclose(), send side closed
@@ -472,7 +473,7 @@ class TestAclose:
 
     @pytest.mark.asyncio
     async def test_async_context_manager_exception_cancels(self):
-        ini, acc, s_ini, _ = make_pair(Mode.BIDI)
+        ini, _acc, s_ini, _ = make_pair(Mode.BIDI)
         with pytest.raises(RuntimeError):
             async with ini:
                 raise RuntimeError("boom")
@@ -518,7 +519,7 @@ class TestOpenAccept:
 class TestWireErrorPaths:
     @pytest.mark.asyncio
     async def test_peer_fin_without_terminal_aborts(self):
-        ini, acc, s_ini, s_acc = make_pair(Mode.BIDI)
+        ini, _acc, _s_ini, s_acc = make_pair(Mode.BIDI)
         # peer sends FIN with no END first
         await s_acc.send(b"", fin=True)
         with pytest.raises(ProtocolError) as exc:
@@ -527,7 +528,7 @@ class TestWireErrorPaths:
 
     @pytest.mark.asyncio
     async def test_data_after_terminal_aborts(self):
-        ini, acc, s_ini, s_acc = make_pair(Mode.BIDI)
+        ini, _acc, _s_ini, s_acc = make_pair(Mode.BIDI)
         # Build a proper END then stray DATA — send the END, then data
 
         from libs.proto.envelope import (
@@ -555,7 +556,7 @@ class TestWireErrorPaths:
             make_end_headers,
         )
 
-        ini, acc, s_ini, s_acc = make_pair(Mode.UNARY)
+        _ini, acc, s_ini, _s_acc = make_pair(Mode.UNARY)
         end_env = Envelope(MsgType.END, headers=make_end_headers(Status.OK))
         await s_ini.send(encode_envelope(end_env))  # was s_acc.send — inverted
         with pytest.raises(ProtocolError) as exc:
@@ -629,7 +630,7 @@ class TestOversize:
     @pytest.mark.asyncio
     async def test_send_rejects_oversize_message(self):
         cfg = ChannelConfig(max_message_bytes=100)
-        ini, acc, _, _ = make_pair(Mode.UNARY, config=cfg)
+        ini, _acc, _, _ = make_pair(Mode.UNARY, config=cfg)
         with pytest.raises(ProtocolError) as exc:
             await ini.send(b"x" * 101)
         assert exc.value.status is Status.RESOURCE_EXHAUSTED
@@ -657,20 +658,20 @@ class TestWireShape:
     async def test_send_produces_data_envelope_then_end(self):
         from libs.proto.envelope import decode_envelope
 
-        ini, acc, s_ini, _ = make_pair(Mode.UNARY)
+        ini, _acc, s_ini, _ = make_pair(Mode.UNARY)
         await ini.send(b"x", end=True)
         kinds = [decode_envelope(raw).type for raw, _ in s_ini.sent]
         assert kinds == [MsgType.DATA, MsgType.END]
 
     @pytest.mark.asyncio
     async def test_terminal_envelope_carries_fin(self):
-        ini, acc, s_ini, _ = make_pair(Mode.UNARY)
+        ini, _acc, s_ini, _ = make_pair(Mode.UNARY)
         await ini.send(b"x", end=True)
         assert s_ini.sent[-1][1] is True  # fin flag on END
 
     @pytest.mark.asyncio
     async def test_non_terminal_envelopes_have_no_fin(self):
-        ini, acc, s_ini, _ = make_pair(Mode.SERVER_STREAM)
+        ini, _acc, s_ini, _ = make_pair(Mode.SERVER_STREAM)
         await ini.send(b"x")
         await ini.end(Status.OK)
         for _raw, fin in s_ini.sent[:-1]:

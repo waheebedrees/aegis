@@ -34,7 +34,9 @@ def authorize_one_of(ids: Iterable[str]) -> Authorizer:
     """Accept any of a fixed set. Use for server with N known nodes."""
     allowed = frozenset(ids)
     if not allowed:
-        raise ValueError("empty allowlist; use authorize_member_of or accept nothing explicitly")
+        raise ValueError(
+            "empty allowlist; use authorize_member_of or accept nothing explicitly"
+        )
     for i in allowed:
         if not i.startswith("spiffe://"):
             raise ValueError(f"not a spiffe id: {i!r}")
@@ -81,7 +83,7 @@ def _harden(fd, path):
 def _harden_windows(path: Path) -> None:
     import ntsecuritycon  # type: ignore
     import win32api  # type: ignore
-    import win32security
+    import win32security  # type: ignore
 
     sd = win32security.SECURITY_DESCRIPTOR()
     sd.SetSecurityDescriptorDacl(1, None, 0)  # type: ignore # NULL DACL == deny everyone
@@ -94,7 +96,9 @@ def _harden_windows(path: Path) -> None:
         user,
     )
     sd.SetSecurityDescriptorDacl(1, dacl, 0)
-    win32security.SetFileSecurity(str(path), win32security.DACL_SECURITY_INFORMATION, sd)
+    win32security.SetFileSecurity(
+        str(path), win32security.DACL_SECURITY_INFORMATION, sd
+    )
 
 
 def write_secret(path: Path, data: bytes, *, mode: int = 0o600) -> str:
@@ -184,7 +188,7 @@ class NodeSpec:
         return authorize_one_of({e.spiffe_id for e in self.peers.values()})
 
     def server_adapter(self):
-        from libs.transport.tls import make_adapter
+        from libs.transport.identity.spiffe_authorizer import make_adapter
 
         return make_adapter(
             peer_id=self.spiffe_id,
@@ -194,7 +198,7 @@ class NodeSpec:
         )
 
     def client_adapter(self, target_id):
-        from libs.transport.tls import make_adapter
+        from libs.transport.identity.spiffe_authorizer import make_adapter
 
         spiffe_id = self.get_node_spiffe_id(target_id)
         return make_adapter(
@@ -223,7 +227,9 @@ def server_ssl_context(*, certfile: str, keyfile: str, cafile: str) -> ssl.SSLCo
 
 def client_ssl_context(*, certfile: str, keyfile: str, cafile: str) -> ssl.SSLContext:
     ctx = _base_context(ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
-    ctx.check_hostname = False  # Identity is validated via SPIFFE URI SAN pinned in wrap()
+    ctx.check_hostname = (
+        False  # Identity is validated via SPIFFE URI SAN pinned in wrap()
+    )
     ctx.load_cert_chain(certfile=certfile, keyfile=keyfile)
     ctx.load_verify_locations(cafile=cafile)
     return ctx
@@ -351,7 +357,7 @@ def generate_node_ca(
         )
         .sign(key, hashes.SHA256())
     )
-    cert_pem, key_pem = pem(cert, key)
+    cert_pem, _key_pem = pem(cert, key)
     cert_path = write_secret(tmp_path / ".ca.cert.pem", cert_pem)
     return cert, key, cert_path
 
@@ -389,7 +395,9 @@ class PKI:
             raise ValueError("spiffe_id not register")
         return spiffe_id.spiffe_id
 
-    def make_cert(self, name, agent_not_after_seconds: float | None = None) -> CertFiles:
+    def make_cert(
+        self, name, agent_not_after_seconds: float | None = None
+    ) -> CertFiles:
         spiffe_id = self.get_node_spiffe_id(name)
         return issue_leaf(
             tmp_path=self.tmp_path,

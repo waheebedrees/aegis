@@ -13,48 +13,43 @@ Bounds:  live calls <= max_call_concurrency (across all transports)
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import math
-from dataclasses import dataclass, field
-
 import re
-
 import time
+from collections.abc import Awaitable, Callable, Iterable, Mapping
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import (
-    TYPE_CHECKING,
     Any,
-    Awaitable,
-    Callable,
-    Iterable,
-    Mapping,
-    Optional,
-    Sequence,
-    Coroutine,
-)
-from libs.transport.stream_session import Stream, StreamError, Transport
-from libs.proto.status import error, Status, ProtocolError
-from libs.proto.codec import DEFAULT_CODECS, OCTET_STREAM, CodecRegistry, Codec
-from libs.proto import (
-    Channel,
-    ChannelError,
-    ChannelConfig,
-    ChannelHello,
-    Mode,
-    TLVEntry,
-    DEFAULT_CODECS,
-    Message,
-    JSON,
-    DEFAULT_MAX_MESSAGE_BYTES,
 )
 
-from libs.proto.hello import HELLO_REGISTRY
+from libs.proto import (
+    DEFAULT_CODECS,
+    DEFAULT_MAX_MESSAGE_BYTES,
+    JSON,
+    OCTET_STREAM,
+    Channel,
+    ChannelConfig,
+    ChannelError,
+    ChannelHello,
+    Message,
+    Mode,
+    TLVEntry,
+)
+from libs.proto.codec import Codec, CodecRegistry
 from libs.proto.envelope import MESSAGE_REGISTRY
+from libs.proto.errors import ProtocolError, Status, error
+from libs.proto.hello import HELLO_REGISTRY
+from libs.transport.stream_session import Stream, StreamError, Transport
 
 log = logging.getLogger(__name__)
 
 
-Validator = Callable[[Any], Any]  # returns the (possibly converted) value; raise to reject
+Validator = Callable[
+    [Any], Any
+]  # returns the (possibly converted) value; raise to reject
 Handler = Callable[["ServerCall"], Awaitable[Any]]
 Next = Callable[["ServerCall"], Awaitable[Any]]
 Interceptor = Callable[["ServerCall", Next], Awaitable[Any]]
@@ -67,7 +62,9 @@ _MAX_DETAIL = 2048
 
 
 def _printable(s: object, limit: int) -> bool:
-    return isinstance(s, str) and 1 <= len(s) <= limit and all(" " < c <= "~" for c in s)
+    return (
+        isinstance(s, str) and 1 <= len(s) <= limit and all(" " < c <= "~" for c in s)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,10 +72,10 @@ class MethodDef:
     name: str
     mode: Mode
     handler: Handler
-    validate_request: Optional[Validator] = None
-    validate_response: Optional[Validator] = None
-    max_message_bytes: Optional[int] = None
-    requires_capability: Optional[str] = None  # enforced by an interceptor (M4)
+    validate_request: Validator | None = None
+    validate_response: Validator | None = None
+    max_message_bytes: int | None = None
+    requires_capability: str | None = None  # enforced by an interceptor (M4)
     idempotent: bool = False
 
     def __post_init__(self) -> None:
@@ -100,7 +97,9 @@ class MethodDef:
             or not 1 <= self.max_message_bytes <= DEFAULT_MAX_MESSAGE_BYTES
         ):
             raise ValueError("max_message_bytes out of range")
-        if self.requires_capability is not None and not _printable(self.requires_capability, 128):
+        if self.requires_capability is not None and not _printable(
+            self.requires_capability, 128
+        ):
             raise ValueError("requires_capability must be printable ASCII <= 128")
         if type(self.idempotent) is not bool:
             raise TypeError("idempotent must be bool")
@@ -138,7 +137,9 @@ class ServiceDef:
             or not self.content_types
             or len(set(self.content_types)) != len(self.content_types)
         ):
-            raise ValueError("content_types must be a non-empty tuple without duplicates")
+            raise ValueError(
+                "content_types must be a non-empty tuple without duplicates"
+            )
         if (
             not isinstance(self.features, frozenset)
             or len(self.features) > 64
@@ -165,7 +166,7 @@ def build_service(obj: object) -> ServiceDef:
 
 
 class ServiceRegistry:
-    __slots__ = ("_svcs", "_frozen")
+    __slots__ = ("_frozen", "_svcs")
 
     def __init__(self, services: Iterable[object] = ()) -> None:
         self._svcs: dict[str, ServiceDef] = {}
@@ -185,11 +186,11 @@ class ServiceRegistry:
         self._svcs[sd.kind] = sd
         return sd
 
-    def freeze(self) -> "ServiceRegistry":
+    def freeze(self) -> ServiceRegistry:
         self._frozen = True
         return self
 
-    def get(self, kind: str) -> Optional[ServiceDef]:
+    def get(self, kind: str) -> ServiceDef | None:
         return self._svcs.get(kind)
 
     def __iter__(self):
@@ -242,10 +243,10 @@ class _CallBase:
         return self._ch.mode
 
     @property
-    def remaining(self) -> Optional[float]:
+    def remaining(self) -> float | None:
         return self._ch.remaining_s()
 
-    def ext(self, tag: int) -> Optional[bytes]:
+    def ext(self, tag: int) -> bytes | None:
         for e in self._ch.hello.extensions:
             if e.tag == tag:
                 return e.value
@@ -257,8 +258,13 @@ class _CallBase:
         raw = detail if type(detail) is bytes else self._codec.encode(detail)
         return raw if len(raw) <= _MAX_DETAIL else b""  # never truncate structure
 
-    async def end(self, *, message: str = "", trailers: tuple[TLVEntry, ...] = ()) -> None:
-        await self._ch.end(message=message, trailers=trailers)
+    async def end(
+        self,
+        status: Status = Status.OK,
+        message: str = "",
+        trailers: dict[int, bytes] | None = None,
+    ) -> None:
+        await self.channel.end(status, message, trailers=trailers)
 
     def cancel(self, reason: str = "cancelled") -> None:
         self._ch.cancel(reason)
@@ -266,12 +272,12 @@ class _CallBase:
 
 class ServerCall(_CallBase):
     __slots__ = (
-        "service",
-        "method_def",
         "context",
-        "open_token",
+        "method_def",
         "open_pop",
+        "open_token",
         "received_at",
+        "service",
     )
 
     def __init__(
@@ -293,7 +299,7 @@ class ServerCall(_CallBase):
         self.received_at = (time.monotonic(),)
 
     @property
-    def remaining(self) -> Optional[float]:
+    def remaining(self) -> float | None:
         return self.channel.remaining_s()
 
     @property
@@ -301,7 +307,7 @@ class ServerCall(_CallBase):
         return self.channel.peer_id
 
     @property
-    def deadline(self) -> Optional[float]:
+    def deadline(self) -> float | None:
         return self.channel.deadline
 
     @property
@@ -312,7 +318,7 @@ class ServerCall(_CallBase):
     def method(self) -> str:
         return self.method_def.name
 
-    async def recv(self, *, timeout: Optional[float] = None) -> Optional[Message]:
+    async def recv(self, *, timeout: float | None = None) -> Message | None:
         self.check_deadline()
         return await self.channel.recv(timeout=timeout)
 
@@ -320,13 +326,18 @@ class ServerCall(_CallBase):
         self.check_deadline()
         await self.channel.send(value, headers=headers)
 
-    async def end(self, status: Status = Status.OK, message: str = "") -> None:
-        await self.channel.end(status, message)
+    async def end(
+        self,
+        status: Status = Status.OK,
+        message: str = "",
+        trailers: dict[int, bytes] | None = None,
+    ) -> None:
+        await self.channel.end(status, message, trailers=trailers)
 
     async def fail(self, status: Status, message: str = "") -> None:
         await self.channel.end(status, message)
 
-    def remaining_s(self) -> Optional[float]:
+    def remaining_s(self) -> float | None:
         if self.deadline is None:
             return None
         return max(0.0, self.deadline - time.monotonic())
@@ -357,7 +368,8 @@ def build_chain(interceptors: Iterable[Interceptor]):
 
 @dataclass(frozen=True, slots=True)
 class ServerConfig:
-    channel: ChannelConfig = ChannelConfig()
+    channel: ChannelConfig = field(default_factory=ChannelConfig)
+
     max_call_concurrency: int = 256
     max_call_seconds: float = 300.0
     linger: float = 5.0
@@ -397,11 +409,11 @@ class VerifiedSession:
 
     @property
     def channel_binding(self):
-        self.transport.channel_binding
+        return self.transport.channel_binding
 
     @property
     def peer_id(self):
-        self.transport.peer_id
+        return self.transport.peer_id
 
     def __post_init__(self) -> None:
         if self.transport.peer_id != self.peer_id:
@@ -430,15 +442,15 @@ def sanitize(text: object, limit: int = 256) -> str:
 
 class Server:
     __slots__ = (
-        "_services",
-        "_codecs",
-        "_headers",
         "_cfg",
         "_chain",
-        "_live",
         "_closing",
+        "_codecs",
+        "_headers",
         "_hello_headers",
+        "_live",
         "_message_headers",
+        "_services",
     )
 
     def __init__(
@@ -495,7 +507,11 @@ class Server:
 
     async def _invoke(self, call: ServerCall) -> Any:
         rem = call.remaining
-        budget = self._cfg.max_call_seconds if rem is None else min(rem, self._cfg.max_call_seconds)
+        budget = (
+            self._cfg.max_call_seconds
+            if rem is None
+            else min(rem, self._cfg.max_call_seconds)
+        )
         scope = asyncio.timeout(budget)
         try:
             async with scope:
@@ -511,17 +527,17 @@ class Server:
         try:
             hello = ChannelHello.decode(st.open_payload)
         except ProtocolError as exc:
-            try:
+            with contextlib.suppress(Exception):
                 st.cancel(status_to_reason(exc.status))
-            except Exception:
-                pass
             return
 
         # 2. Resolve method.
         try:
             m = svc.require_method(hello.method)
         except ProtocolError:
-            _cancel_with_status(st, Status.NOT_FOUND, f"unknown method {hello.method!r}"[:80])
+            _cancel_with_status(
+                st, Status.NOT_FOUND, f"unknown method {hello.method!r}"[:80]
+            )
             return
 
         if hello.mode is not m.mode:
@@ -538,7 +554,7 @@ class Server:
             _cancel_with_status(st, Status.UNSUPPORTED_MEDIA, "codec")
             return
 
-        deadline_at: Optional[float] = None
+        deadline_at: float | None = None
         if hello.deadline_ms:
             declared = hello.deadline_ms / 1000.0
             if declared > self._cfg.deadline_ms:
@@ -620,13 +636,11 @@ class Server:
             await ch.fail(status, detail)
             await ch.aclose()  # <-- drains the client's pending DATA+END, then closes
         except Exception:
-            try:
+            with contextlib.suppress(Exception):
                 stream.cancel(f"reject:{status.name.lower()}"[:64])
-            except Exception:
-                pass
 
     async def _dispatch(
-        self, svc: ServiceDef, m: Optional[MethodDef], ch: Channel, st: Stream
+        self, svc: ServiceDef, m: MethodDef | None, ch: Channel, st: Stream
     ) -> None:
         pass
         hello = ch.hello
@@ -644,7 +658,9 @@ class Server:
             )
         ct = hello.content_type or OCTET_STREAM
         if ct not in svc.content_types:
-            return await self._reject(ch, Status.UNSUPPORTED_MEDIA, ",".join(svc.content_types))
+            return await self._reject(
+                ch, Status.UNSUPPORTED_MEDIA, ",".join(svc.content_types)
+            )
 
         call = ServerCall(
             ch,
@@ -658,13 +674,7 @@ class Server:
             result = await self._invoke(call)
             await self._complete(call, result)
         except ChannelError as exc:
-            await self._reject(
-                ch,
-                exc.status,
-                exc.message,
-                retry_after_ms=exc.retry_after_ms,
-                detail=exc.detail,
-            )
+            raise exc
 
         except Exception:
             log.exception(

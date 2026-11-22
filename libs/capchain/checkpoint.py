@@ -81,7 +81,9 @@ _STATEMENT_TIMEOUT_MS = 5000
 def _kind(value: str) -> str:
     kind = _ALIASES.get(value.strip().lower())
     if kind is None:
-        raise ValueError(f"unknown store type {value!r}; use memory, database, or redis")
+        raise ValueError(
+            f"unknown store type {value!r}; use memory, database, or redis"
+        )
     return kind
 
 
@@ -443,7 +445,9 @@ class InMemoryBudgetLedger:
             if record is None or record.state != ReservationState.RESERVED:
                 return
             self._outstanding.pop(handle.handle, None)
-            self._remaining[record.cid] = self._remaining.get(record.cid, 0) + record.amount
+            self._remaining[record.cid] = (
+                self._remaining.get(record.cid, 0) + record.amount
+            )
             for jti, _ in record.path:
                 key = (record.cid, jti)
                 self._hop_spent[key] = max(
@@ -1703,14 +1707,18 @@ class _AsyncClients:
 
     async def pool(self, dsn: str | None, schema: str) -> object:
         if not dsn:
-            raise ValueError("database store requires postgres_dsn / CAPCHAIN_POSTGRES_DSN")
+            raise ValueError(
+                "database store requires postgres_dsn / CAPCHAIN_POSTGRES_DSN"
+            )
         key = dsn + "\0" + schema
         pool = self.pg.get(key)
         if pool is None:
             try:
                 from psycopg_pool import AsyncConnectionPool
             except ImportError as e:
-                raise RuntimeError("pip install 'psycopg[binary]>=3.1' 'psycopg-pool>=3.2'") from e
+                raise RuntimeError(
+                    "pip install 'psycopg[binary]>=3.1' 'psycopg-pool>=3.2'"
+                ) from e
             pool = AsyncConnectionPool(
                 dsn,
                 min_size=1,
@@ -1868,7 +1876,8 @@ async def _check_redis(
     if any durable store is backed by Redis (ledger, revocation, evidence,
     enrollments). Replay-only deployments may skip AOF."""
     uses_redis_for_durable = any(
-        spec.type == "redis" and name in ("ledger", "revocation", "evidence", "enrollments")
+        spec.type == "redis"
+        and name in ("ledger", "revocation", "evidence", "enrollments")
         for name, spec in specs
     )
     for client in clients._redis.values():

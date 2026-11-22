@@ -3,7 +3,6 @@ import struct
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
-
 from libs.proto import (
     MAX_HDR_BYTES,
     MESSAGE_REGISTRY,
@@ -135,7 +134,9 @@ def test_hello_non_canonical_bytes_rejected():
     # Hand-build METHOD before MODE; canonical order is MODE (0x01) first.
     mode_tlv = struct.pack(">HBH", int(HelloTag.MODE), 0x01, 1) + b"\x01"
     method_tlv = struct.pack(">HBH", int(HelloTag.METHOD), 0x01, 1) + b"M"
-    ct_tlv = struct.pack(">HBH", int(HelloTag.CONTENT_TYPE), 0x01, 16) + b"application/cbor"
+    ct_tlv = (
+        struct.pack(">HBH", int(HelloTag.CONTENT_TYPE), 0x01, 16) + b"application/cbor"
+    )
     out_of_order = method_tlv + mode_tlv + ct_tlv
     with pytest.raises(ProtocolError) as exc:
         ChannelHello.decode(out_of_order)
@@ -185,7 +186,9 @@ def test_hello_critical_extension_rejected_by_unknown_side():
     ext_tlv = struct.pack(">HBH", 0x2001, 0x01, 1) + b"x"
     mode_tlv = struct.pack(">HBH", int(HelloTag.MODE), 0x01, 1) + b"\x01"
     method_tlv = struct.pack(">HBH", int(HelloTag.METHOD), 0x01, 1) + b"M"
-    ct_tlv = struct.pack(">HBH", int(HelloTag.CONTENT_TYPE), 0x01, 16) + b"application/cbor"
+    ct_tlv = (
+        struct.pack(">HBH", int(HelloTag.CONTENT_TYPE), 0x01, 16) + b"application/cbor"
+    )
     hostile = mode_tlv + ct_tlv + method_tlv + ext_tlv
     with pytest.raises(ProtocolError) as exc:
         ChannelHello.decode(hostile)
@@ -205,7 +208,9 @@ def test_hello_truncation_any_prefix_raises():
     priority=st.integers(min_value=0, max_value=7),
 )
 def test_hello_property_roundtrip(method, deadline, priority):
-    h = ChannelHello(mode=Mode.UNARY, method=method, deadline_ms=deadline, priority=priority)
+    h = ChannelHello(
+        mode=Mode.UNARY, method=method, deadline_ms=deadline, priority=priority
+    )
     raw = h.encode()
     decoded = ChannelHello.decode(raw)
     assert decoded.method == method

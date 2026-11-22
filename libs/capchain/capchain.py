@@ -172,7 +172,9 @@ _DELEGATION_BASE = frozenset(
     }
 )
 BLOCK_FIELDS: frozenset[str] = _DELEGATION_BASE  # delegation blocks
-AUTHORITY_FIELDS: frozenset[str] = _DELEGATION_BASE | {"enrollment_receipt"}  # block 0 only
+AUTHORITY_FIELDS: frozenset[str] = _DELEGATION_BASE | {
+    "enrollment_receipt"
+}  # block 0 only
 
 POP_FIELDS: frozenset[str] = frozenset(
     {"ver", "typ", "aud", "ath", "res", "act", "ph", "ts", "nonce", "cb"}
@@ -560,7 +562,9 @@ class TrustedRoots:
             raise ValueError("enrollment_authority_key must be raw bytes")
         raw_ea = bytes(enrollment_authority_key)
         if len(raw_ea) != PUBLIC_KEY_BYTES:
-            raise ValueError(f"enrollment_authority_key must be {PUBLIC_KEY_BYTES} bytes")
+            raise ValueError(
+                f"enrollment_authority_key must be {PUBLIC_KEY_BYTES} bytes"
+            )
         self.enrollment_authority_key: bytes = raw_ea
 
         for issuer_id, keys in issuers.items():
@@ -576,7 +580,9 @@ class TrustedRoots:
                     raise ValueError(f"{issuer_id}: keys must be raw bytes")
                 raw = bytes(key)
                 if len(raw) != PUBLIC_KEY_BYTES:
-                    raise ValueError(f"{issuer_id}: key must be {PUBLIC_KEY_BYTES} bytes")
+                    raise ValueError(
+                        f"{issuer_id}: key must be {PUBLIC_KEY_BYTES} bytes"
+                    )
                 kid = thumbprint(raw)
                 existing = self._by_thumbprint.get(kid)
                 if existing is not None and existing[0] != issuer_id:
@@ -758,7 +764,9 @@ class Scope:
             "audience",
         ):
             values = body[name]
-            if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+            if not isinstance(values, list) or not all(
+                isinstance(v, str) for v in values
+            ):
                 raise RejectError(
                     Code.TOKEN_MALFORMED,
                     f"scope.{name}",
@@ -1104,7 +1112,10 @@ def verify_pop(
             raise RejectError(Code.POP_BINDING, name)
 
     nonce = body_fields["nonce"]
-    if not isinstance(nonce, str) or not MIN_NONCE_CHARS <= len(nonce) <= MAX_NONCE_CHARS:
+    if (
+        not isinstance(nonce, str)
+        or not MIN_NONCE_CHARS <= len(nonce) <= MAX_NONCE_CHARS
+    ):
         raise RejectError(Code.POP_MALFORMED, "nonce")
 
     _check_channel_binding(body_fields, channel_binding)
@@ -1796,7 +1807,9 @@ def verify_chain(
         ) = body, scope, link_hash(block)
         previous_nbf, previous_exp = nbf, exp
 
-    assert previous is not None and previous_scope is not None and root_scope is not None
+    assert (
+        previous is not None and previous_scope is not None and root_scope is not None
+    )
 
     return Verdict(
         model=model,

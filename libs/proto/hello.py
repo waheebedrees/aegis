@@ -4,16 +4,16 @@ import struct
 from dataclasses import dataclass
 from enum import IntEnum
 
-from libs.proto.status import ProtocolError, Status, malformed
+from libs.proto.errors import ProtocolError, Status, malformed
+from libs.proto.headers import HeaderRegistry, HeaderSpec
 from libs.proto.tlv import TLVEntry
-from libs.proto.headers import HeaderSpec, HeaderRegistry
 
 __all__ = [
-    "Mode",
-    "HelloTag",
-    "ChannelHello",
     "HELLO_REGISTRY",
     "MAX_HELLO_BYTES",
+    "ChannelHello",
+    "HelloTag",
+    "Mode",
 ]
 
 _U32 = struct.Struct(">I")
@@ -117,7 +117,10 @@ class ChannelHello:
         for ext in self.extensions:
             if not isinstance(ext, TLVEntry) or ext.tag < 0x1000:
                 raise malformed("extension tag")
-        if type(self.initial_credit) is not int or not 0 <= self.initial_credit <= 0x7FFFFFFF:
+        if (
+            type(self.initial_credit) is not int
+            or not 0 <= self.initial_credit <= 0x7FFFFFFF
+        ):
             raise ProtocolError(Status.MALFORMED, "initial_credit out of range")
         if self.initial_credit and self.mode is not Mode.BIDI:
             raise ProtocolError(Status.MALFORMED, "INITIAL_CREDIT only valid for BIDI")
@@ -132,7 +135,9 @@ class ChannelHello:
             ),
         ]
         if self.method:
-            fields.append(TLVEntry(HelloTag.METHOD, _ascii(self.method, "method", 1, 128), True))
+            fields.append(
+                TLVEntry(HelloTag.METHOD, _ascii(self.method, "method", 1, 128), True)
+            )
         if self.deadline_ms:
             fields.append(TLVEntry(HelloTag.DEADLINE_MS, _U32.pack(self.deadline_ms)))
         if self.correlation_id:
@@ -165,7 +170,9 @@ class ChannelHello:
             fields.append(TLVEntry(HelloTag.PRIORITY, bytes((self.priority,))))
 
         if self.initial_credit:
-            fields.append(TLVEntry(HelloTag.INITIAL_CREDIT, bytes((self.initial_credit,))))
+            fields.append(
+                TLVEntry(HelloTag.INITIAL_CREDIT, bytes((self.initial_credit,)))
+            )
 
         fields.extend(self.extensions)
         return registry.encode(fields, max_bytes=MAX_HELLO_BYTES, max_fields=32)
@@ -175,7 +182,7 @@ class ChannelHello:
         cls,
         raw: bytes,
         registry: HeaderRegistry = HELLO_REGISTRY,
-    ) -> "ChannelHello":
+    ) -> ChannelHello:
         if type(raw) is not bytes or not raw:
             raise malformed("empty hello")
         fields = registry.decode(raw, max_bytes=MAX_HELLO_BYTES, max_fields=32)
@@ -195,7 +202,9 @@ class ChannelHello:
             raise malformed("invalid mode") from None
         content_type = by_tag[int(HelloTag.CONTENT_TYPE)].decode("ascii")
         method = (
-            by_tag[int(HelloTag.METHOD)].decode("ascii") if int(HelloTag.METHOD) in by_tag else ""
+            by_tag[int(HelloTag.METHOD)].decode("ascii")
+            if int(HelloTag.METHOD) in by_tag
+            else ""
         )
         deadline_ms = (
             _U32.unpack(by_tag[int(HelloTag.DEADLINE_MS)])[0]
@@ -216,10 +225,14 @@ class ChannelHello:
             if int(HelloTag.SCHEMA_ID) in by_tag
             else ""
         )
-        priority = by_tag[int(HelloTag.PRIORITY)][0] if int(HelloTag.PRIORITY) in by_tag else 0
+        priority = (
+            by_tag[int(HelloTag.PRIORITY)][0] if int(HelloTag.PRIORITY) in by_tag else 0
+        )
 
         initial_credit = (
-            by_tag[int(HelloTag.INITIAL_CREDIT)][0] if int(HelloTag.INITIAL_CREDIT) in by_tag else 0
+            by_tag[int(HelloTag.INITIAL_CREDIT)][0]
+            if int(HelloTag.INITIAL_CREDIT) in by_tag
+            else 0
         )
 
         hello = cls(
@@ -240,4 +253,3 @@ class ChannelHello:
             raise malformed("non-canonical ChannelHello")
 
         return hello
-    
