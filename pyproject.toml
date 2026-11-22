@@ -38,12 +38,9 @@ dev = [
 
 
 
-[tool.ruff]
-target-version = "py311"
-line-length = 100
-
-[tool.ruff.lint]
-select = ["E", "F", "I", "B", "UP", "ASYNC", "S"]
+# [tool.ruff]
+# target-version = "py311"
+# line-length = 100
 
 [tool.mypy]
 python_version = "3.11"
@@ -64,10 +61,39 @@ exclude = [
   "**/__pycache__",
 ]
 
+[tool.ruff]
+target-version = "py313"
+line-length = 88
+src = ["libs", "tests"]
+
+[tool.ruff.lint]
+# Start conservative; expand later.
+select = [
+    "E", "W",     # pycodestyle
+    "F",          # pyflakes — the important ones
+    "I",          # isort
+    "B",          # bugbear
+    "UP",         # pyupgrade
+    "C4",         # comprehensions
+    "SIM",        # simplify
+    "RUF",        # ruff-specific
+]
+ignore = [
+    "E501",       # line-too-long — let the formatter handle it
+    "SIM108",     # ternary — don't force
+    "B008",       # call-in-default (FastAPI-style, not applicable)
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**/*.py" = ["B", "SIM"]     # tests can be pragmatic
+"libs/proto/errors.py" = ["E741"]  # we have `l` in a few lambdas
+"tests/**/*" = ["S101", "S110", 'ASYNC109', "S105"]
+"libs/**/*" = ["S101", "S110", 'ASYNC109', "S105", "S603", "RUF059"]
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 
-[tool.ruff.lint.per-file-ignores]
-"tests/**/*" = ["S101", "S110", 'ASYNC109', "S105"]
-"libs/**/*" = ["S101", "S110", 'ASYNC109', "S105"]

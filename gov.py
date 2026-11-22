@@ -222,7 +222,9 @@ KEY_BYTES = 32
 
 def _require_32(raw: bytes) -> bytes:
     if len(raw) != KEY_BYTES:
-        raise ValueError(f"ed25519 public key must be {KEY_BYTES} bytes, got {len(raw)}")
+        raise ValueError(
+            f"ed25519 public key must be {KEY_BYTES} bytes, got {len(raw)}"
+        )
     return raw
 
 
@@ -340,7 +342,9 @@ def _render(doc: dict) -> str:
         "[policy]",
         f"max_depth = {p['max_depth']}",
         "models = [" + ", ".join(f'"{m}"' for m in p["models"]) + "]",
-        "peer_bound_tools = [" + ", ".join(f'"{t}"' for t in p.get("peer_bound_tools", [])) + "]",
+        "peer_bound_tools = ["
+        + ", ".join(f'"{t}"' for t in p.get("peer_bound_tools", []))
+        + "]",
         "edges = [",
     ]
     for e in p["edges"]:
@@ -448,7 +452,9 @@ def _scope_from_args(args: argparse.Namespace, prefix: str) -> dict:
 
 def _add_scope_args(sp: argparse.ArgumentParser, prefix: str) -> None:
     sp.add_argument(f"--{prefix}-tools", required=True, help="comma-separated tool ids")
-    sp.add_argument(f"--{prefix}-budget", type=int, required=True, help="budget in micros")
+    sp.add_argument(
+        f"--{prefix}-budget", type=int, required=True, help="budget in micros"
+    )
     sp.add_argument(
         f"--{prefix}-audience",
         required=True,
@@ -597,7 +603,9 @@ def _render_node_toml(d: dict) -> str:
         f'cert_file     = "{p(d["tls"]["cert_file"])}"',
         f'key_file      = "{p(d["tls"]["key_file"])}"',
         f'ca_file       = "{p(d["tls"]["ca_file"])}"',
-        "trust_domains = [" + ", ".join(f'"{x}"' for x in d["tls"]["trust_domains"]) + "]",
+        "trust_domains = ["
+        + ", ".join(f'"{x}"' for x in d["tls"]["trust_domains"])
+        + "]",
         "",
         "[governance]",
         f'bundle_file             = "{p(d["governance"]["bundle_file"])}"',
@@ -662,7 +670,9 @@ def cmd_gen_node(args: argparse.Namespace) -> int:
     key = Path(args.key) if args.key else Path("certs") / f"{name}.key"
     ca = Path(args.ca)
     bundle = Path(args.bundle)
-    state = Path(args.state) if args.state else Path("state") / f"{name}.governance.state"
+    state = (
+        Path(args.state) if args.state else Path("state") / f"{name}.governance.state"
+    )
 
     if "://" not in args.spiffe_id:
         log.error("--spiffe-id: bad format %r", args.spiffe_id)
@@ -708,9 +718,13 @@ def cmd_gen_node(args: argparse.Namespace) -> int:
     stores = args.stores_backend if role in ("gateway", "issuer") else None
 
     workload_seed = (
-        Path(args.workload_seed) if args.workload_seed else Path("keys") / f"{name}.seed"
+        Path(args.workload_seed)
+        if args.workload_seed
+        else Path("keys") / f"{name}.seed"
     )
-    governor_seed = Path(args.governor_seed) if args.governor_seed else Path("keys") / "issuer.seed"
+    governor_seed = (
+        Path(args.governor_seed) if args.governor_seed else Path("keys") / "issuer.seed"
+    )
 
     if args.gen_seed:
         if role != "agent":
@@ -838,7 +852,11 @@ def cmd_sign(args: argparse.Namespace) -> int:
 
     try:
         current = cc.CapChainKey.from_seed(load_seed(Path(args.key)))
-        nxt = cc.CapChainKey.from_seed(load_seed(Path(args.next_key))) if args.next_key else None
+        nxt = (
+            cc.CapChainKey.from_seed(load_seed(Path(args.next_key)))
+            if args.next_key
+            else None
+        )
     except (OSError, ValueError) as exc:
         log.error("key error: %s", exc)
         return 2
@@ -973,7 +991,10 @@ def cmd_add_edge(args: argparse.Namespace) -> int:
     wildcard edge is added before a specific one, the wildcard wins.
     """
     doc = _load_decoded(Path(args.file))
-    if any(e["parent"] == args.parent and e["child"] == args.child for e in doc["policy"]["edges"]):
+    if any(
+        e["parent"] == args.parent and e["child"] == args.child
+        for e in doc["policy"]["edges"]
+    ):
         log.error("edge already exists")
         return 2
     doc["policy"]["edges"].append(
@@ -1079,7 +1100,9 @@ def cmd_remove_pricing(args: argparse.Namespace) -> int:
     """Remove a pricing rule by exact tool name."""
     doc = _load_decoded(Path(args.file))
     before = len(doc["pricing"]["rules"])
-    doc["pricing"]["rules"] = [r for r in doc["pricing"]["rules"] if r["tool"] != args.tool]
+    doc["pricing"]["rules"] = [
+        r for r in doc["pricing"]["rules"] if r["tool"] != args.tool
+    ]
     if len(doc["pricing"]["rules"]) == before:
         log.error("pricing for %s not found", args.tool)
         return 2
@@ -1149,7 +1172,9 @@ def _build_parser() -> argparse.ArgumentParser:
         required=True,
         help="short name (defaults for paths and peer names)",
     )
-    sp.add_argument("--role", required=True, choices=["gateway", "issuer", "agent", "tool"])
+    sp.add_argument(
+        "--role", required=True, choices=["gateway", "issuer", "agent", "tool"]
+    )
     sp.add_argument("--spiffe-id", required=True)
     sp.add_argument(
         "--environment",
@@ -1187,7 +1212,9 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # ─ read-only ─
     sub.add_parser("show", help="summarize governance.toml").set_defaults(func=cmd_show)
-    sub.add_parser("validate", help="validate governance.toml").set_defaults(func=cmd_validate)
+    sub.add_parser("validate", help="validate governance.toml").set_defaults(
+        func=cmd_validate
+    )
 
     # ─ sign ─
     sp = sub.add_parser("sign", help="compile and sign the bundle")

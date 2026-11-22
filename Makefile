@@ -121,5 +121,7 @@ sh:
 	@$(COMPOSE) exec $(SRC) bash
 
 
-push:
-	gh push 
+check:
+	ruff check libs/ tests/
+	ruff format --check libs/ tests/
+	pytest tests/ -q

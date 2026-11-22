@@ -1,4 +1,4 @@
-"""libs/transport/stream/stream_session.py — multiplexed session over the v4 framing.
+"""libs/transport/stream_session.py — multiplexed session over the v4 framing.
 
 Role model: the client opens streams (odd ids, strictly increasing); the
 server accepts them. There is no stream-id collision space.
@@ -22,6 +22,7 @@ peer can never produce. Races that two correct peers can legitimately hit
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import logging
@@ -76,13 +77,13 @@ log = logging.getLogger(__name__)
 
 __all__ = [
     "PROTOCOL_VERSION",
-    "TransportConfig",
-    "TransportError",
-    "StreamError",
-    "StreamSigner",
     "HmacStreamSigner",
     "Stream",
+    "StreamError",
+    "StreamSigner",
     "Transport",
+    "TransportConfig",
+    "TransportError",
 ]
 
 PROTOCOL_VERSION = 4
@@ -174,7 +175,9 @@ class StreamSigner(Protocol):
 
     def sign(self, stream_id: int, seq: int, fin: bool, data: bytes) -> bytes: ...
 
-    def verify(self, stream_id: int, seq: int, fin: bool, data: bytes, mac: bytes) -> None: ...
+    def verify(
+        self, stream_id: int, seq: int, fin: bool, data: bytes, mac: bytes
+    ) -> None: ...
 
 
 class HmacStreamSigner:
@@ -186,7 +189,7 @@ class HmacStreamSigner:
     to its stream id, so it cannot be replayed onto another stream.
     """
 
-    __slots__ = ("_send_key", "_recv_key")
+    __slots__ = ("_recv_key", "_send_key")
 
     def __init__(self, send_ikm: bytes, recv_ikm: bytes) -> None:
         for k in (send_ikm, recv_ikm):
@@ -208,7 +211,9 @@ class HmacStreamSigner:
     def sign(self, stream_id: int, seq: int, fin: bool, data: bytes) -> bytes:
         return self._mac(self._send_key, stream_id, seq, fin, data)
 
-    def verify(self, stream_id: int, seq: int, fin: bool, data: bytes, mac: bytes) -> None:
+    def verify(
+        self, stream_id: int, seq: int, fin: bool, data: bytes, mac: bytes
+    ) -> None:
         expected = self._mac(self._recv_key, stream_id, seq, fin, data)
         if not hmac.compare_digest(expected, mac):
             raise StreamError("MAC_MISMATCH", str(stream_id))
@@ -230,14 +235,21 @@ class TransportConfig:
     def __post_init__(self) -> None:
         _bounded(self.max_frame, "max_frame", MIN_MAX_FRAME, MAX_FRAME_BYTES)
         _bounded(self.max_streams, "max_streams", 1, MAX_STREAMS)
-        _bounded(self.stream_window, "stream_window", MIN_STREAM_WINDOW, MAX_STREAM_WINDOW)
+        _bounded(
+            self.stream_window, "stream_window", MIN_STREAM_WINDOW, MAX_STREAM_WINDOW
+        )
         if self.max_streams * self.stream_window > MAX_BUFFERED:
             raise ValueError("max_streams * stream_window exceeds MAX_BUFFERED")
         if self.max_streams * PER_STREAM_OVERHEAD > MAX_STREAM_OVERHEAD:
-            raise ValueError("max_streams * per-stream OPEN metadata exceeds MAX_STREAM_OVERHEAD")
+            raise ValueError(
+                "max_streams * per-stream OPEN metadata exceeds MAX_STREAM_OVERHEAD"
+            )
         # A single maximal chunk must fit in our own advertised frame size,
         # otherwise the peer could never use the window we advertise.
-        if FIXED_OVERHEAD + MAC_LEN + 8 + min(self.stream_window, MAX_CHUNK_BYTES) > self.max_frame:
+        if (
+            FIXED_OVERHEAD + MAC_LEN + 8 + min(self.stream_window, MAX_CHUNK_BYTES)
+            > self.max_frame
+        ):
             raise ValueError("max_frame too small for stream_window")
         for name in (
             "handshake_timeout",
@@ -259,30 +271,30 @@ class Stream:
     or delivered by Transport.accept (server)."""
 
     __slots__ = (
-        "_t",
-        "_sid",
+        "_buf",
         "_kind",
-        "_peer_window",
-        "_window",
         "_open_body",
         "_open_payload",
-        "_open_token",
         "_open_pop",
-        "_signer",
-        "_send_seq",
-        "_send_sent",
-        "_send_granted",
-        "_send_fin",
-        "_send_lock",
-        "_send_ev",
-        "_recv_seq",
+        "_open_token",
+        "_peer_window",
         "_recv_buffered",
-        "_buf",
-        "_remote_fin",
-        "_recv_lock",
         "_recv_ev",
+        "_recv_lock",
+        "_recv_seq",
+        "_remote_fin",
         "_reset",
+        "_send_ev",
+        "_send_fin",
+        "_send_granted",
+        "_send_lock",
+        "_send_sent",
+        "_send_seq",
+        "_sid",
+        "_signer",
+        "_t",
         "_touched",
+        "_window",
     )
 
     def __init__(
@@ -398,7 +410,9 @@ class Stream:
     def __repr__(self) -> str:
         return f"<Stream sid={self._sid} kind={self._kind!r} reset={self._reset!r}>"
 
-    async def send(self, data: bytes, *, fin: bool = False, timeout: float | None = None) -> None:
+    async def send(
+        self, data: bytes, *, fin: bool = False, timeout: float | None = None
+    ) -> None:
         if type(data) is not bytes:
             raise StreamError("BAD_DATA", type(data).__name__)
         if type(fin) is not bool:
@@ -438,7 +452,9 @@ class Stream:
             if type(mac) is not bytes or len(mac) != MAC_LEN:
                 raise StreamError("BAD_MAC")
 
-            frame = make_stream_data(stream_id=self._sid, seq=seq, data=data, mac=mac, fin=fin)
+            frame = make_stream_data(
+                stream_id=self._sid, seq=seq, data=data, mac=mac, fin=fin
+            )
 
             # Commit before the write. A failed write tears the whole
             # connection down, so no partial state can survive it.
@@ -582,47 +598,49 @@ class Transport:
     """Use Transport.establish(). The client opens streams; the server accepts."""
 
     __slots__ = (
-        "_config",
-        "_is_client",
-        "_peer_id",
-        "_tag",
-        "_fs",
-        "_signer",
-        "_peer_max_frame",
-        "_peer_window",
-        "_peer_max_streams",
-        "_inbound_limit",
-        "_streams",
-        "_pending",
         "_accept_ev",
-        "_next_sid",
+        "_cancels",
+        "_channel_binding",
+        "_closed",
+        "_config",
+        "_credits",
+        "_ctl_ev",
+        "_data_bucket",  # [tokens, last_monotoni,
+        "_data_handlers",  # kind -> Callable[[Frame], None]
+        "_down",
+        "_fs",
+        "_inbound_limit",
+        "_is_client",
         "_last_peer_sid",
         "_max_sid",
-        "_retired",
-        "_retired_set",
-        "_retired_cap",
-        "_stale_bytes",
-        "_cancels",
-        "_credits",
-        "_pong",
+        "_next_sid",
         "_outstanding_pings",
-        "_ctl_ev",
-        "_stop_ev",
+        "_peer_id",
+        "_peer_max_frame",
+        "_peer_max_streams",
+        "_peer_window",
+        "_pending",
+        "_pong",
+        "_reader",
+        "_retired",
+        "_retired_cap",
+        "_retired_set",
+        "_session_out",  # deque[Frame], drained by _control_loop
+        "_signer",
+        "_stale_bytes",
         "_stop_code",
+        "_stop_ev",
         "_stop_notify",
         "_stopping",
-        "_down",
-        "_closed",
-        "_reader",
-        "_workers",
+        "_streams",
         "_supervisor",
-        "_data_handlers",  # kind -> Callable[[Frame], None]
-        "_session_out",  # deque[Frame], drained by _control_loop
-        "_data_bucket",  # [tokens, last_monotoni,
-        "_channel_binding",
+        "_tag",
+        "_workers",
     )
 
-    def __init__(self, tls: TlsConnection, config: TransportConfig, *, is_client: bool) -> None:
+    def __init__(
+        self, tls: TlsConnection, config: TransportConfig, *, is_client: bool
+    ) -> None:
         if not isinstance(config, TransportConfig):
             raise TypeError("config must be a TransportConfig")
         if type(is_client) is not bool:
@@ -689,10 +707,8 @@ class Transport:
         try:
             self = cls(tls, config, is_client=is_client)
         except BaseException:
-            try:
+            with contextlib.suppress(Exception):
                 tls.writer.close()
-            except Exception:
-                pass
             raise
         try:
             await asyncio.wait_for(self._handshake(), config.handshake_timeout)
@@ -796,7 +812,9 @@ class Transport:
         skipped, so a cancel storm can never block or overflow accept()."""
         if self._is_client:
             raise StreamError("ROLE", "client does not accept streams")
-        deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
+        deadline = (
+            None if timeout is None else asyncio.get_running_loop().time() + timeout
+        )
         while True:
             while self._pending:
                 sid, st = next(iter(self._pending.items()))
@@ -834,7 +852,11 @@ class Transport:
         For async work, push `frame` onto an asyncio.Queue and return.
         Unknown kinds are silently dropped (bounded rate, see _on_session_data).
         """
-        if not isinstance(kind, str) or not (1 <= len(kind) <= 64) or not kind.isascii():
+        if (
+            not isinstance(kind, str)
+            or not (1 <= len(kind) <= 64)
+            or not kind.isascii()
+        ):
             raise ValueError("kind must be 1..64 ASCII chars")
         if not callable(handler):
             raise TypeError("handler must be callable")
@@ -858,7 +880,11 @@ class Transport:
         """
         if self._stopping:
             return
-        if not isinstance(kind, str) or not (1 <= len(kind) <= 64) or not kind.isascii():
+        if (
+            not isinstance(kind, str)
+            or not (1 <= len(kind) <= 64)
+            or not kind.isascii()
+        ):
             raise ValueError("kind must be 1..64 ASCII chars")
         if not isinstance(body, (bytes, bytearray)) or len(body) > DATA_MAX_BODY - 66:
             raise ValueError("body too large")
@@ -988,7 +1014,9 @@ class Transport:
         try:
             while True:
                 try:
-                    await asyncio.wait_for(self._stop_ev.wait(), self._config.ping_interval)
+                    await asyncio.wait_for(
+                        self._stop_ev.wait(), self._config.ping_interval
+                    )
                 except TimeoutError:
                     pass
                 else:
@@ -1029,7 +1057,9 @@ class Transport:
                     sid, n = next(iter(self._credits.items()))
                     del self._credits[sid]
                     n = min(n, MAX_WINDOW_CREDIT)
-                    if not await self._write(make_window_update(stream_id=sid, credits=n)):
+                    if not await self._write(
+                        make_window_update(stream_id=sid, credits=n)
+                    ):
                         return
 
                 while self._session_out and not self._stopping:
@@ -1358,10 +1388,8 @@ class Transport:
             # Best-effort CLOSE. Skipped if a stalled write still holds the
             # writer lock: shutdown must not inherit a peer's stall.
             if notify and not self._fs.writer.busy and not self._fs.writer.closed:
-                try:
+                with contextlib.suppress(Exception):
                     await self._fs.send(make_close(code), timeout=CLOSE_WRITE_TIMEOUT)
-                except Exception:
-                    pass
             try:
                 await self._fs.close(code)
             except Exception:

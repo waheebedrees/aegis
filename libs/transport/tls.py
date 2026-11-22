@@ -15,35 +15,34 @@ Fail-closed rules:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import hmac
 import ssl
 import time
-from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import UTC
 from typing import Protocol, runtime_checkable
 
 from cryptography import x509
+from libs.proto.crypto.kdf import SessionSecrets, derive_session_secrets
+from libs.proto.errors import TLSSetupError
+from libs.transport.identity import DEFAULT_TRUST_DOMAIN, SPIFFE_PREFIX
 
 __all__ = [
     "ALPN",
-    "TRUST_DOMAIN",
-    "SPIFFE_URI_PREFIX",
-    "EXPORTER_LABEL",
+    "DEFAULT_TLS_POLICY",
     "EXPORTER_CONTEXT",
+    "EXPORTER_LABEL",
     "EXPORTER_LENGTH",
     "SUPPORTED_TLS_VERSIONS",
-    "Authorizer",
-    "TransportSetupError",
-    "TlsPolicy",
-    "DEFAULT_TLS_POLICY",
+    "TRUST_DOMAIN",
+    "URI_PREFIX",
     "PeerVerifier",
-    "SpiffeAdapter",
-    "TlsConnection",
     "SessionSecrets",
+    "TlsConnection",
+    "TlsPolicy",
     "cert_validity",
-    "extract_spiffe_id",
     "split_exporter",
 ]
 
@@ -51,8 +50,8 @@ __all__ = [
 # ALPN is a *string*. set_alpn_protocols() requires Iterable[str] and
 # selected_alpn_protocol() returns str | None. Never make this bytes.
 ALPN = "aegis/v1"
-TRUST_DOMAIN = "aegis"
-SPIFFE_URI_PREFIX = "spiffe://"
+TRUST_DOMAIN = DEFAULT_TRUST_DOMAIN
+URI_PREFIX = SPIFFE_PREFIX
 
 # RFC 9266 section 3 channel-binding exporter parameters.
 EXPORTER_LABEL = b"EXPORTER-Channel-Binding"
@@ -71,47 +70,6 @@ _FORBIDDEN_CIPHER_TOKENS = (
     "CBC",
 )
 
-_MAX_SPIFFE_URI = 2048
-_MAX_TRUST_DOMAIN = 255
-
-Authorizer = Callable[[str], bool]
-
-
-def authorize_id(spiffe_id: str) -> Authorizer:
-    """Accept exactly one SPIFFE ID. Use for client dialing one known server."""
-    if not spiffe_id.startswith("spiffe://"):
-        raise ValueError(f"not a spiffe id: {spiffe_id!r}")
-    return lambda peer: peer == spiffe_id
-
-
-def authorize_one_of(ids: Iterable[str]) -> Authorizer:
-    """Accept any of a fixed set. Use for server with N known nodes."""
-    allowed = frozenset(ids)
-    if not allowed:
-        raise ValueError("empty allowlist; use authorize_member_of or accept nothing explicitly")
-    for i in allowed:
-        if not i.startswith("spiffe://"):
-            raise ValueError(f"not a spiffe id: {i!r}")
-    return lambda peer: peer in allowed
-
-
-def authorize_member_of(trust_domain: str) -> Authorizer:
-    """Accept any workload in a trust domain. e.g. 'spiffe://aegis-test'."""
-    td = trust_domain.rstrip("/")
-    if not td.startswith("spiffe://"):
-        raise ValueError(f"not a trust domain: {trust_domain!r}")
-    prefix = td + "/"
-    return lambda peer: peer.startswith(prefix)
-
-
-class TransportSetupError(Exception):
-    __slots__ = ("code", "detail")
-
-    def __init__(self, code: str, detail: str = "") -> None:
-        super().__init__(f"{code}: {detail}" if detail else code)
-        self.code = code
-        self.detail = detail
-
 
 @dataclass(frozen=True, slots=True)
 class TlsPolicy:
@@ -124,7 +82,9 @@ class TlsPolicy:
     clock_skew_s: float = 30.0
 
     def __post_init__(self) -> None:
-        if not self.allowed_versions or not (self.allowed_versions <= SUPPORTED_TLS_VERSIONS):
+        if not self.allowed_versions or not (
+            self.allowed_versions <= SUPPORTED_TLS_VERSIONS
+        ):
             raise ValueError(
                 f"only {sorted(SUPPORTED_TLS_VERSIONS)} are supported; "
                 f"got {sorted(self.allowed_versions)!r}"
@@ -138,7 +98,10 @@ class TlsPolicy:
             raise ValueError("exporter_label must be non-empty bytes")
         if not isinstance(self.exporter_context, bytes):
             raise ValueError("exporter_context must be bytes")
-        if type(self.clock_skew_s) not in (int, float) or not 0 <= self.clock_skew_s <= 300:
+        if (
+            type(self.clock_skew_s) not in (int, float)
+            or not 0 <= self.clock_skew_s <= 300
+        ):
             raise ValueError("clock_skew_s must be a number in 0..300")
 
 
@@ -152,26 +115,6 @@ class PeerVerifier(Protocol):
     def verify_peer(self, cert: x509.Certificate) -> str: ...
 
 
-@dataclass(frozen=True, slots=True)
-class SessionSecrets:
-    """Domain-separated outputs of the TLS exporter.
-
-    channel_binding may be published in PoPs and audit records. The two stream
-    secrets are independent of it and of each other; neither can be derived
-    from a disclosed channel_binding.
-    """
-
-    channel_binding: bytes = field(repr=False)
-    stream_ikm_c2s: bytes = field(repr=False)
-    stream_ikm_s2c: bytes = field(repr=False)
-
-    def for_role(self, is_client: bool) -> tuple[bytes, bytes]:
-        """Return (send_ikm, recv_ikm) for this endpoint."""
-        if is_client:
-            return self.stream_ikm_c2s, self.stream_ikm_s2c
-        return self.stream_ikm_s2c, self.stream_ikm_c2s
-
-
 def cert_validity(cert: x509.Certificate) -> tuple[float, float]:
     """Return (not_before, not_after) as POSIX UTC seconds."""
     try:
@@ -183,63 +126,30 @@ def cert_validity(cert: x509.Certificate) -> tuple[float, float]:
     return nb.timestamp(), na.timestamp()
 
 
-def _parse_spiffe_uri(uri: str) -> tuple[str, str]:
-    """Validate spiffe://<trust-domain>/<path> and return (td, path)."""
-    if not isinstance(uri, str) or not uri.startswith(SPIFFE_URI_PREFIX):
-        raise TransportSetupError("URI is not a SPIFFE ID")
-    if len(uri) > _MAX_SPIFFE_URI or any(ord(c) <= 0x20 or ord(c) >= 0x7F for c in uri):
-        raise TransportSetupError("invalid characters or length in SPIFFE ID")
-    if "?" in uri or "#" in uri or "@" in uri or "%" in uri:
-        raise TransportSetupError(
-            "SPIFFE ID must not contain userinfo, escapes, query, or fragment"
-        )
-    rest = uri[len(SPIFFE_URI_PREFIX) :]
-    trust_domain, sep, path = rest.partition("/")
-    if not trust_domain or len(trust_domain) > _MAX_TRUST_DOMAIN or not sep or not path:
-        raise TransportSetupError("SPIFFE ID requires trust domain and workload path")
-    if trust_domain != trust_domain.lower():
-        raise TransportSetupError("SPIFFE trust domain must be lowercase")
-    if any(seg in ("", ".", "..") for seg in path.split("/")):
-        raise TransportSetupError("SPIFFE ID contains invalid path segment")
-    return trust_domain, path
-
-
-def extract_spiffe_id(cert: x509.Certificate) -> str:
-    """Extract the single SPIFFE URI SAN from an already chain-verified cert."""
-    try:
-        san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
-        uris = san.value.get_values_for_type(x509.UniformResourceIdentifier)
-    except x509.ExtensionNotFound:
-        raise TransportSetupError("peer certificate missing SAN extension") from None
-    except Exception as exc:
-        raise TransportSetupError(
-            f"peer certificate SAN parse failed: {type(exc).__name__}"
-        ) from None
-
-    ids = [u for u in uris if isinstance(u, str) and u.startswith(SPIFFE_URI_PREFIX)]
-    if len(ids) != 1:
-        raise TransportSetupError(f"expected exactly one SPIFFE URI SAN, got {len(ids)}")
-    _parse_spiffe_uri(ids[0])
-    return ids[0]
-
-
 def split_exporter(raw_exporter: bytes, *, alpn: str = ALPN) -> SessionSecrets:
     """HKDF-style split of the raw 32-byte exporter into three secrets.
-
     One-way domain separation: recording channel_binding in PoPs or audit logs
     reveals nothing about either stream secret, and the two directions are
     independent so chunks cannot be reflected.
+    this method Deprecated so we keep if as references
     """
-    if not isinstance(raw_exporter, (bytes, bytearray)) or len(raw_exporter) != EXPORTER_LENGTH:
-        raise TransportSetupError("raw exporter must be exactly 32 bytes")
+    if (
+        not isinstance(raw_exporter, (bytes, bytearray))
+        or len(raw_exporter) != EXPORTER_LENGTH
+    ):
+        raise TLSSetupError("raw exporter must be exactly 32 bytes")
     if not isinstance(alpn, str) or not alpn.isascii() or not alpn:
-        raise TransportSetupError("alpn must be a non-empty ASCII string")
+        raise TLSSetupError("alpn must be a non-empty ASCII string")
     salt = b"aegis-exporter-root-v4:" + alpn.encode("ascii")
     prk = hmac.new(salt, bytes(raw_exporter), hashlib.sha256).digest()
     return SessionSecrets(
         channel_binding=hmac.new(prk, b"aegis-cb-v4\x01", hashlib.sha256).digest(),
-        stream_ikm_c2s=hmac.new(prk, b"aegis-stream-c2s-v4\x02", hashlib.sha256).digest(),
-        stream_ikm_s2c=hmac.new(prk, b"aegis-stream-s2c-v4\x03", hashlib.sha256).digest(),
+        stream_ikm_c2s=hmac.new(
+            prk, b"aegis-stream-c2s-v4\x02", hashlib.sha256
+        ).digest(),
+        stream_ikm_s2c=hmac.new(
+            prk, b"aegis-stream-s2c-v4\x03", hashlib.sha256
+        ).digest(),
     )
 
 
@@ -261,119 +171,33 @@ def _derive_session_secrets(
     zeroization, change `native_exporter` to write into a caller-supplied
     `bytearray` and call it with `bytearray(EXPORTER_LENGTH)`.
     """
-    from libs.transport._exporter import native_exporter
+    from libs.proto.crypto._exporter import ChannelBindingError, native_exporter
 
-    raw = native_exporter(
-        sslsock,
-        EXPORTER_LENGTH,
-        policy.exporter_label,
-        context=policy.exporter_context,
-    )
+    try:
+        raw = native_exporter(
+            sslsock,
+            EXPORTER_LENGTH,
+            policy.exporter_label,
+            context=policy.exporter_context,
+        )
+    except ChannelBindingError as exc:
+        raise TLSSetupError(code=exc.code, detail=exc.detail) from exc
+
     if not isinstance(raw, (bytes, bytearray)) or len(raw) != EXPORTER_LENGTH:
-        raise TransportSetupError("exporter must return exactly 32 raw bytes")
+        raise TLSSetupError("exporter must return exactly 32 raw bytes")
 
     # Copy into a scrubable buffer, then drop the last reference to the
     # immutable original. From this point on, the only reachable copy is
     # `scratch`, which we zero in `finally`.
     scratch = bytearray(raw)
     del raw
-
     try:
-        salt = b"aegis-exporter-root-v4:" + alpn.encode("ascii")
-        prk = hmac.new(salt, bytes(scratch), hashlib.sha256).digest()
-        return SessionSecrets(
-            channel_binding=hmac.new(prk, b"aegis-cb-v4\x01", hashlib.sha256).digest(),
-            stream_ikm_c2s=hmac.new(prk, b"aegis-stream-c2s-v4\x02", hashlib.sha256).digest(),
-            stream_ikm_s2c=hmac.new(prk, b"aegis-stream-s2c-v4\x03", hashlib.sha256).digest(),
-        )
+        return derive_session_secrets(scratch, alpn=alpn)
     finally:
         # Zero the buffer we own. `prk` is `bytes` and cannot be scrubbed,
         # but it goes out of scope when this frame exits. The three derived
         # outputs are the only secrets that leave this function.
         scratch[:] = b"\x00" * EXPORTER_LENGTH
-
-
-@dataclass(frozen=True, slots=True)
-class SpiffeAdapter:
-    """SPIFFE mTLS peer verifier: trust domain, ACL, and no self-loop."""
-
-    peer_id: str
-    authorize: Authorizer
-    target_node_id: str | None = None
-    trust_domain: str = TRUST_DOMAIN
-
-    def __post_init__(self) -> None:
-        # peer_id must be a *fully formed* SPIFFE ID. Previously any non-empty
-        # string passed, which silently disabled the self-loop check below.
-        if not isinstance(self.peer_id, str) or not self.peer_id:
-            raise ValueError("peer_id must be a non-empty string")
-        _parse_spiffe_uri(self.peer_id)
-
-        if not callable(self.authorize):
-            raise TypeError("authorize must be callable")
-
-        if not isinstance(self.trust_domain, str) or not self.trust_domain:
-            raise ValueError("trust_domain must be a non-empty string")
-        # Reuse the SPIFFE URI validator so lowercase / length / character
-        # rules are enforced by the same code path that checks peer certs.
-        # The trailing "/_" is a throwaway path — only the authority matters.
-        td, _ = _parse_spiffe_uri(f"{SPIFFE_URI_PREFIX}{self.trust_domain}/_")
-        if td != self.trust_domain:
-            raise ValueError(
-                f"trust_domain must be a bare lowercase authority: {self.trust_domain!r}"
-            )
-
-        if self.target_node_id is not None:
-            # A typo here used to surface as "peer identity mismatch" at
-            # handshake time; reject at construction instead.
-            if not isinstance(self.target_node_id, str) or not self.target_node_id:
-                raise ValueError("target_node_id must be a non-empty string")
-            _parse_spiffe_uri(self.target_node_id)
-
-    def check_trust_domain(self, spiffe_id: str) -> str:
-        td, _ = _parse_spiffe_uri(spiffe_id)
-        if td != self.trust_domain:
-            raise TransportSetupError(f"trust domain {td!r} != expected {self.trust_domain!r}")
-        return td
-
-    def verify_peer(self, cert: x509.Certificate) -> str:
-        spiffe_id = extract_spiffe_id(cert)  # already URI-validated
-        self.check_trust_domain(spiffe_id)
-
-        # Self-loop: both sides are now guaranteed to be full SPIFFE IDs,
-        # so this comparison actually fires.
-        if spiffe_id == self.peer_id:
-            raise TransportSetupError("self-connection rejected")
-
-        # Pin before authorize. When the caller already knows the one peer
-        # they want, don't hand a wrong identity to the authorizer — it may
-        # log, rate-limit, or otherwise have side effects.
-        if self.target_node_id is not None and spiffe_id != self.target_node_id:
-            raise TransportSetupError("peer identity mismatch")
-
-        try:
-            allowed = self.authorize(spiffe_id)
-        except Exception as exc:
-            raise TransportSetupError(f"authorizer raised {type(exc).__name__}") from None
-        if allowed is not True:
-            raise TransportSetupError(f"peer not authorized: {spiffe_id!r}")
-
-        return spiffe_id
-
-
-def make_adapter(
-    peer_id: str,
-    authorize: Authorizer,
-    target_node_id: str | None = None,
-    *,
-    trust_domain: str,
-) -> SpiffeAdapter:
-    return SpiffeAdapter(
-        peer_id=peer_id,
-        target_node_id=target_node_id,
-        authorize=authorize,
-        trust_domain=trust_domain,
-    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -414,13 +238,13 @@ class TlsConnection:
                 policy=policy,
                 now=time.time() if now is None else now,
             )
-        except TransportSetupError:
+        except TLSSetupError:
             writer.close()
             raise
         except BaseException as exc:
             writer.close()
             if isinstance(exc, Exception):
-                raise TransportSetupError(type(exc).__name__) from exc
+                raise TLSSetupError(type(exc).__name__) from exc
             raise
 
     @classmethod
@@ -443,10 +267,8 @@ class TlsConnection:
                 now=now,
             )
         except BaseException:
-            try:
+            with contextlib.suppress(Exception):
                 await writer.wait_closed()
-            except Exception:
-                pass
             raise
 
     @classmethod
@@ -471,73 +293,85 @@ class TlsConnection:
         9. Exporter extraction and one-way split; raw exporter discarded
         """
         if not isinstance(adapter, PeerVerifier):
-            raise TransportSetupError("adapter must implement verify_peer")
+            raise TLSSetupError("adapter must implement verify_peer")
 
         sslsock = writer.get_extra_info("ssl_object")
         if not isinstance(sslsock, ssl.SSLObject):
-            raise TransportSetupError("socket is not TLS")
+            raise TLSSetupError(code="SOCKET_NOT_TLS", detail="socket is not TLS")
 
         # 1-2. Handshake complete and acceptable cipher.
         cipher_info = sslsock.cipher()
         if not cipher_info or not cipher_info[0]:
-            raise TransportSetupError("no cipher negotiated")
+            raise TLSSetupError("NO_CIPHER", "no cipher negotiated")
         cipher_upper = str(cipher_info[0]).upper()
         if any(tok in cipher_upper for tok in _FORBIDDEN_CIPHER_TOKENS):
-            raise TransportSetupError(f"forbidden cipher: {cipher_info[0]}")
+            raise TLSSetupError(
+                "FORBIDDEN_CIPHER", f"forbidden cipher: {cipher_info[0]}"
+            )
 
         # 3. TLS version.
         version = sslsock.version()
         if version not in policy.allowed_versions:
-            raise TransportSetupError(
-                f"TLS version {version!r} not in {sorted(policy.allowed_versions)}"
+            raise TLSSetupError(
+                "TLS_VERSION",
+                f"TLS version {version!r} not in {sorted(policy.allowed_versions)}",
             )
 
         # 4. ALPN.
         negotiated_alpn = sslsock.selected_alpn_protocol()
         if negotiated_alpn is None or negotiated_alpn not in policy.allowed_alpns:
-            raise TransportSetupError(
-                f"ALPN mismatch: got {negotiated_alpn!r}, allowed {policy.allowed_alpns!r}"
+            raise TLSSetupError(
+                "ALPN",
+                f"ALPN mismatch: got {negotiated_alpn!r}, allowed {policy.allowed_alpns!r}",
             )
 
         # 5. Strict mTLS context mode. Missing context is fatal, not skipped:
         #    getpeercert() returns an attacker-supplied cert under CERT_NONE.
         ctx = getattr(sslsock, "context", None)
         if not isinstance(ctx, ssl.SSLContext):
-            raise TransportSetupError("TLS context is not inspectable")
+            raise TLSSetupError("TLS_CONTEXT", "TLS context is not inspectable")
         if ctx.verify_mode != ssl.CERT_REQUIRED:
-            raise TransportSetupError("SSLContext.verify_mode must be CERT_REQUIRED")
+            raise TLSSetupError(
+                "VERIFY_MODE", "SSLContext.verify_mode must be CERT_REQUIRED"
+            )
         if ctx.check_hostname:
             # SPIFFE identity is URI-SAN based; DNS hostname checking must be
             # off, and leaving it on silently changes which SANs matter.
-            raise TransportSetupError("check_hostname must be False for SPIFFE mTLS")
+            raise TLSSetupError(
+                "CHECK_HOSTNAME", "check_hostname must be False for SPIFFE mTLS"
+            )
 
         # 6. Verified peer certificate. The dict form is empty unless OpenSSL
         #    actually completed chain verification; the DER form is not.
         if not sslsock.getpeercert():
-            raise TransportSetupError("peer certificate not verified by TLS stack")
+            raise TLSSetupError(
+                "PEER_NOT_VERIFIED", "peer certificate not verified by TLS stack"
+            )
         der = sslsock.getpeercert(binary_form=True)
         if not der:
-            raise TransportSetupError("no peer certificate presented")
+            raise TLSSetupError("PEER_NO_CERT", "no peer certificate presented")
         try:
             cert = x509.load_der_x509_certificate(der)
         except Exception as exc:
-            raise TransportSetupError(
-                f"peer certificate DER parse failed: {type(exc).__name__}"
+            raise TLSSetupError(
+                "CERT_PARSE", f"peer certificate DER parse failed: {type(exc).__name__}"
             ) from None
 
         # 7. Validity window.
         not_before, not_after = cert_validity(cert)
         if not_after <= not_before:
-            raise TransportSetupError("peer certificate has an empty validity window")
+            raise TLSSetupError(
+                "CERT_EMPTY_VALIDITY", "peer certificate has an empty validity window"
+            )
         if now + policy.clock_skew_s < not_before:
-            raise TransportSetupError("peer certificate not yet valid")
+            raise TLSSetupError("CERT_NOT_YET_VALID", "peer certificate not yet valid")
         if now - policy.clock_skew_s > not_after:
-            raise TransportSetupError("peer certificate expired")
+            raise TLSSetupError("CERT_EXPIRED", "peer certificate expired")
 
         # 8. Identity and authorization.
         peer_id = adapter.verify_peer(cert)
         if not isinstance(peer_id, str) or not peer_id:
-            raise TransportSetupError("verifier returned an invalid peer id")
+            raise TLSSetupError("SAN_MISSING", "verifier returned an invalid peer id")
         # 9. Exporter split. The raw exporter never leaves this frame.
         secrets_ = _derive_session_secrets(sslsock, policy, negotiated_alpn)
 

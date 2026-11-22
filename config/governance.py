@@ -248,7 +248,9 @@ class CostRule:
 
 
 class StaticCostModel:
-    def __init__(self, rules: Iterable[CostRule], *, default: ToolCost | None = None) -> None:
+    def __init__(
+        self, rules: Iterable[CostRule], *, default: ToolCost | None = None
+    ) -> None:
         self._rules = tuple(rules)
         self._default = default
         self._exact: dict[str, ToolCost] = {}
@@ -338,7 +340,9 @@ class Governance:
                 f"governance v{self.version} not yet valid",
             )
         if now >= self.expires_at:
-            raise cc.error(cc.Code.STATE_UNAVAILABLE, f"governance v{self.version} expired")
+            raise cc.error(
+                cc.Code.STATE_UNAVAILABLE, f"governance v{self.version} expired"
+            )
 
 
 def _model(value: Any, where: str) -> str:
@@ -376,7 +380,9 @@ def _compile_cost(value: Any, where: str, *, with_tool: bool) -> dict:
     return out
 
 
-def _parse_cost(value: Any, where: str, *, with_tool: bool) -> tuple[str | None, ToolCost]:
+def _parse_cost(
+    value: Any, where: str, *, with_tool: bool
+) -> tuple[str | None, ToolCost]:
     keys = ("base", "per_kib", "max") + (("tool",) if with_tool else ())
     t = table(value, where, keys)
     try:
@@ -470,9 +476,13 @@ class GovernanceLoader:
         clock: Callable[[], int] = lambda: int(time.time()),
     ) -> None:
         if previous_authority_keys and previous_keys_expire_at is None:
-            raise ConfigError("previous_authority_keys requires previous_keys_expire_at")
+            raise ConfigError(
+                "previous_authority_keys requires previous_keys_expire_at"
+            )
         if previous_keys_expire_at is not None and not previous_authority_keys:
-            raise ConfigError("previous_keys_expire_at has no previous_authority_keys to bound")
+            raise ConfigError(
+                "previous_keys_expire_at has no previous_authority_keys to bound"
+            )
         self._bundle_file = Path(bundle_file)
         self._state_file = Path(state_file)
         self._authority_keys = tuple(authority_keys)
@@ -501,7 +511,9 @@ class GovernanceLoader:
         try:
             raw = self._bundle_file.read_bytes()
         except OSError as exc:
-            raise ConfigError(f"cannot read bundle {self._bundle_file}: {exc}") from None
+            raise ConfigError(
+                f"cannot read bundle {self._bundle_file}: {exc}"
+            ) from None
 
         now = self._clock()
         prior = self._read_state()
@@ -573,11 +585,15 @@ class GovernanceLoader:
         except FileNotFoundError:
             return None
         except OSError as exc:
-            raise ConfigError(f"governance state unreadable ({self._state_file}): {exc}") from None
+            raise ConfigError(
+                f"governance state unreadable ({self._state_file}): {exc}"
+            ) from None
         try:
             data = json.loads(raw)
         except ValueError as exc:
-            raise ConfigError(f"governance state corrupt: {self._state_file}: {exc}") from None
+            raise ConfigError(
+                f"governance state corrupt: {self._state_file}: {exc}"
+            ) from None
         if (
             not isinstance(data, dict)
             or type(data.get("version")) is not int
@@ -680,7 +696,9 @@ class GovernanceRuntime(Generic[T]):
         try:
             built = self._build(gov)
         except Exception:
-            log.exception("governance v%d failed to build; keeping previous", gov.version)
+            log.exception(
+                "governance v%d failed to build; keeping previous", gov.version
+            )
             return False
         self._current = (gov, built)  # single reference swap
         log.info("governance v%d installed digest=%s", gov.version, gov.digest[:16])
@@ -801,7 +819,9 @@ def _pubkey(value: Any, where: str) -> bytes:
     except cc.RejectError:
         raise ConfigError(f"{where}: invalid base64") from None
     if len(raw) != cc.PUBLIC_KEY_BYTES:
-        raise ConfigError(f"{where}: expected a {cc.PUBLIC_KEY_BYTES}-byte Ed25519 public key")
+        raise ConfigError(
+            f"{where}: expected a {cc.PUBLIC_KEY_BYTES}-byte Ed25519 public key"
+        )
     return raw
 
 
@@ -834,12 +854,16 @@ def load_seed(source: str | bytes | Path) -> bytes:
     """
     if isinstance(source, bytes):
         if len(source) != cc.PRIVATE_SEED_BYTES:
-            raise ConfigError(f"seed: expected {cc.PRIVATE_SEED_BYTES} bytes, got {len(source)}")
+            raise ConfigError(
+                f"seed: expected {cc.PRIVATE_SEED_BYTES} bytes, got {len(source)}"
+            )
         return source
 
     path = Path(source)
     if os.name != "nt" and path.stat().st_mode & 0o077:
-        raise ConfigError(f"{path}: secret file must not be group/world accessible (chmod 600)")
+        raise ConfigError(
+            f"{path}: secret file must not be group/world accessible (chmod 600)"
+        )
 
     try:
         raw = path.read_bytes()
@@ -882,7 +906,9 @@ def load_seed(source: str | bytes | Path) -> bytes:
         if len(seed) == cc.PRIVATE_SEED_BYTES:
             return seed
 
-    raise ConfigError(f"{path}: cannot decode as raw {cc.PRIVATE_SEED_BYTES}B, b64, or hex")
+    raise ConfigError(
+        f"{path}: cannot decode as raw {cc.PRIVATE_SEED_BYTES}B, b64, or hex"
+    )
 
 
 def load_node_config(path: str | Path) -> NodeConfig:
@@ -912,7 +938,9 @@ def load_node_config(path: str | Path) -> NodeConfig:
     tt = table(t["tls"], "tls", ("trust_domains",))
     domains = frozenset(texts(tt["trust_domains"], "tls.trust_domains", 16))
     if not domains or any("/" in d or ":" in d for d in domains):
-        raise ConfigError("tls.trust_domains: expected bare trust-domain names, e.g. ['aegis']")
+        raise ConfigError(
+            "tls.trust_domains: expected bare trust-domain names, e.g. ['aegis']"
+        )
 
     tls = TlsConfig(
         trust_domains=domains,
@@ -931,7 +959,9 @@ def load_node_config(path: str | Path) -> NodeConfig:
     )
     keys = tuple(
         _pubkey(k, f"governance.authority_keys[{i}]")
-        for i, k in enumerate(texts(gt["authority_keys"], "governance.authority_keys", 8))
+        for i, k in enumerate(
+            texts(gt["authority_keys"], "governance.authority_keys", 8)
+        )
     )
     if not keys:
         raise ConfigError("governance.authority_keys: at least one key required")
@@ -940,7 +970,9 @@ def load_node_config(path: str | Path) -> NodeConfig:
     prev_keys = (
         tuple(
             _pubkey(k, f"governance.previous_authority_keys[{i}]")
-            for i, k in enumerate(texts(prev_keys_raw, "governance.previous_authority_keys", 8))
+            for i, k in enumerate(
+                texts(prev_keys_raw, "governance.previous_authority_keys", 8)
+            )
         )
         if prev_keys_raw is not None
         else ()
@@ -965,7 +997,9 @@ def load_node_config(path: str | Path) -> NodeConfig:
 
     governance = GovernanceConfig(
         bundle_file=file_path(gt["bundle_file"], "governance.bundle_file", base),
-        state_file=file_path(gt["state_file"], "governance.state_file", base, must_exist=False),
+        state_file=file_path(
+            gt["state_file"], "governance.state_file", base, must_exist=False
+        ),
         authority_keys=keys,
         reload_interval=number(
             gt.get("reload_interval_seconds", 30),
@@ -980,7 +1014,9 @@ def load_node_config(path: str | Path) -> NodeConfig:
 
     listen = None
     if "listen" in t:
-        listen = Listen(*_host_port(table(t["listen"], "listen", ("host", "port")), "listen"))
+        listen = Listen(
+            *_host_port(table(t["listen"], "listen", ("host", "port")), "listen")
+        )
 
     peers: dict[str, Endpoint] = {}
     raw_peers = t.get("peers", {})
@@ -991,7 +1027,9 @@ def load_node_config(path: str | Path) -> NodeConfig:
             raise ConfigError(f"peers.{name}: invalid peer name")
         pt = table(value, f"peers.{name}", ("host", "port", "spiffe_id"))
         host, port = _host_port(pt, f"peers.{name}")
-        peers[name] = Endpoint(host, port, spiffe(pt["spiffe_id"], f"peers.{name}.spiffe_id"))
+        peers[name] = Endpoint(
+            host, port, spiffe(pt["spiffe_id"], f"peers.{name}.spiffe_id")
+        )
 
     stores = None
     if "stores" in t:
@@ -1003,7 +1041,9 @@ def load_node_config(path: str | Path) -> NodeConfig:
         )
         backend = text(st["backend"], "stores.backend")
         if backend not in {"memory", "redis", "database"}:
-            raise ConfigError("stores.backend: expected 'memory', 'redis', or 'database'")
+            raise ConfigError(
+                "stores.backend: expected 'memory', 'redis', or 'database'"
+            )
         if backend == "memory" and environment != "development":
             raise ConfigError(
                 "stores.backend = 'memory' is only permitted with environment = 'development'"
@@ -1063,7 +1103,9 @@ def _canonical_key_b64(value: Any, where: str) -> str:
         except Exception:
             continue
         if len(raw) != cc.PUBLIC_KEY_BYTES:
-            raise ConfigError(f"{where}: expected {cc.PUBLIC_KEY_BYTES} bytes, got {len(raw)}")
+            raise ConfigError(
+                f"{where}: expected {cc.PUBLIC_KEY_BYTES} bytes, got {len(raw)}"
+            )
         return cc.b64e(raw)
     raise ConfigError(f"{where}: invalid base64")
 
@@ -1125,7 +1167,9 @@ def compile_document(source: Mapping[str, Any]) -> dict:
                     "child": e["child"],
                     "max_ttl": e["max_ttl"],
                     "max_children": e.get("max_children", 32),
-                    "ceiling": _scope(e["ceiling"], f"policy.edges[{i}].ceiling").to_body(),
+                    "ceiling": _scope(
+                        e["ceiling"], f"policy.edges[{i}].ceiling"
+                    ).to_body(),
                 }
                 for i, e in enumerate(
                     tables(
@@ -1142,7 +1186,9 @@ def compile_document(source: Mapping[str, Any]) -> dict:
                 "holder": r["holder"],
                 "ttl": r["ttl"],
                 "max_depth": r.get("max_depth", 1),
-                "model": _model(r.get("model", cc.Model.KEY_BOUND), f"issuance[{i}].model"),
+                "model": _model(
+                    r.get("model", cc.Model.KEY_BOUND), f"issuance[{i}].model"
+                ),
                 "scope": _scope(r["scope"], f"issuance[{i}].scope").to_body(),
             }
             for i, r in enumerate(
@@ -1173,7 +1219,9 @@ def compile_document(source: Mapping[str, Any]) -> dict:
 
     # FIX: canonical enrollment authority key + optional constraint table
     if "enrollment" in trust:
-        doc["enrollment_authority"] = _canonical_key_b64(trust["enrollment"], "trust.enrollment")
+        doc["enrollment_authority"] = _canonical_key_b64(
+            trust["enrollment"], "trust.enrollment"
+        )
 
     if s.get("enrollment"):
         t = table(
@@ -1223,12 +1271,16 @@ def parse_document(doc: Mapping[str, Any], digest: str) -> Governance:
 
     # trust roots
     issuers: dict[str, list[bytes]] = {}
-    for i, r in enumerate(tables(d["roots"], "roots", ("issuer", "keys"), max_items=64)):
+    for i, r in enumerate(
+        tables(d["roots"], "roots", ("issuer", "keys"), max_items=64)
+    ):
         issuer = spiffe(r["issuer"], f"roots[{i}].issuer")
         if issuer in issuers:
             raise ConfigError(f"roots[{i}]: duplicate issuer {issuer}")
         try:
-            issuers[issuer] = [cc.b64d(k) for k in texts(r["keys"], f"roots[{i}].keys", 8)]
+            issuers[issuer] = [
+                cc.b64d(k) for k in texts(r["keys"], f"roots[{i}].keys", 8)
+            ]
         except cc.RejectError:
             raise ConfigError(f"roots[{i}].keys: invalid base64") from None
 
@@ -1242,7 +1294,9 @@ def parse_document(doc: Mapping[str, Any], digest: str) -> Governance:
         except cc.RejectError:
             raise ConfigError("enrollment_authority: invalid base64") from None
         if len(enrollment_key) != cc.PUBLIC_KEY_BYTES:
-            raise ConfigError(f"enrollment_authority: expected {cc.PUBLIC_KEY_BYTES} bytes")
+            raise ConfigError(
+                f"enrollment_authority: expected {cc.PUBLIC_KEY_BYTES} bytes"
+            )
 
     try:
         roots = cc.TrustedRoots(enrollment_key, issuers)
@@ -1271,7 +1325,9 @@ def parse_document(doc: Mapping[str, Any], digest: str) -> Governance:
                     child=spiffe(e["child"], f"{w}.child", pattern=True),
                     ceiling=_scope(e["ceiling"], f"{w}.ceiling"),
                     max_ttl=integer(e["max_ttl"], f"{w}.max_ttl", lo=1, hi=86400),
-                    max_children=integer(e["max_children"], f"{w}.max_children", lo=1, hi=4096),
+                    max_children=integer(
+                        e["max_children"], f"{w}.max_children", lo=1, hi=4096
+                    ),
                 )
             )
         except ValueError as exc:
@@ -1292,7 +1348,9 @@ def parse_document(doc: Mapping[str, Any], digest: str) -> Governance:
                 _model(v, f"policy.models[{i}]")
                 for i, v in enumerate(texts(p["models"], "policy.models"))
             ),
-            peer_bound_tools=frozenset(texts(p["peer_bound_tools"], "policy.peer_bound_tools")),
+            peer_bound_tools=frozenset(
+                texts(p["peer_bound_tools"], "policy.peer_bound_tools")
+            ),
         )
     except (ValueError, TypeError) as exc:
         raise ConfigError(f"policy: {exc}") from None
@@ -1312,7 +1370,9 @@ def parse_document(doc: Mapping[str, Any], digest: str) -> Governance:
                 holder=spiffe(r["holder"], f"{w}.holder", pattern=True),
                 scope=_scope(r["scope"], f"{w}.scope"),
                 ttl=integer(r["ttl"], f"{w}.ttl", lo=1, hi=86400),
-                max_depth=integer(r["max_depth"], f"{w}.max_depth", hi=cc.MAX_BLOCKS - 1),
+                max_depth=integer(
+                    r["max_depth"], f"{w}.max_depth", hi=cc.MAX_BLOCKS - 1
+                ),
                 model=_model(r["model"], f"{w}.model"),
             )
         )
@@ -1354,7 +1414,9 @@ def parse_document(doc: Mapping[str, Any], digest: str) -> Governance:
         raise ConfigError(f"pricing: {exc}") from None
 
     _cross_check(policy, issuance, enrollment, cost)
-    return Governance(version, nbf, exp, digest, roots, policy, cost, issuance, enrollment)
+    return Governance(
+        version, nbf, exp, digest, roots, policy, cost, issuance, enrollment
+    )
 
 
 def _cross_check(
@@ -1368,7 +1430,9 @@ def _cross_check(
     if policy.peer_bound_tools and cc.Model.PEER_BOUND not in policy.allowed_models:
         raise ConfigError("policy: peer_bound_tools requires the 'peer_bound' model")
 
-    scopes = [(f"policy.edges[{i}].ceiling", e.ceiling) for i, e in enumerate(policy.edges)]
+    scopes = [
+        (f"policy.edges[{i}].ceiling", e.ceiling) for i, e in enumerate(policy.edges)
+    ]
     scopes += [(f"issuance[{i}].scope", r.scope) for i, r in enumerate(issuance.rules)]
     if enrollment is not None:
         scopes.append(("enrollment.ceiling", enrollment.ceiling))
@@ -1404,12 +1468,16 @@ def _cross_check(
 
     if enrollment is not None:
         if enrollment.model not in policy.allowed_models:
-            raise ConfigError(f"enrollment: model {enrollment.model!r} is not allowed by policy")
+            raise ConfigError(
+                f"enrollment: model {enrollment.model!r} is not allowed by policy"
+            )
 
 
 def _require_32(raw: bytes) -> bytes:
     if len(raw) != KEY_BYTES:
-        raise ValueError(f"ed25519 public key must be {KEY_BYTES} bytes, got {len(raw)}")
+        raise ValueError(
+            f"ed25519 public key must be {KEY_BYTES} bytes, got {len(raw)}"
+        )
     return raw
 
 
@@ -1443,7 +1511,9 @@ def load_raw(source: str | bytes | Path) -> bytes:
         return _require_32(source)
 
     s = str(source)
-    looks_like_path = isinstance(source, Path) or s.endswith(_PATH_HINTS) or "/" in s or "\\" in s
+    looks_like_path = (
+        isinstance(source, Path) or s.endswith(_PATH_HINTS) or "/" in s or "\\" in s
+    )
 
     if looks_like_path:
         p = Path(source)
@@ -1564,7 +1634,9 @@ def _open_bundle_full(
     if len(body) > MAX_BUNDLE_BYTES:
         raise ConfigError("bundle body too large")
     if not any(hmac.compare_digest(public_key, k) for k in keys):
-        raise ConfigError("bundle is signed by a key that is not a pinned governance authority")
+        raise ConfigError(
+            "bundle is signed by a key that is not a pinned governance authority"
+        )
 
     try:
         cc.verify_signature(
@@ -1596,7 +1668,9 @@ def _open_bundle_full(
     try:
         doc = cc.decode(body)
     except cc.RejectError as exc:
-        raise ConfigError(f"bundle body is not canonical: {exc.detail or exc.code}") from None
+        raise ConfigError(
+            f"bundle body is not canonical: {exc.detail or exc.code}"
+        ) from None
     return parse_document(doc, _digest(body)), public_key, next_pk
 
 
