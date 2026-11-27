@@ -149,9 +149,7 @@ def authorize_one_of(ids: Iterable[str]) -> Authorizer:
     except TypeError:
         raise ValueError("ids must be an iterable of SPIFFE ID strings") from None
     if not raw:
-        raise ValueError(
-            "empty allowlist; use authorize_member_of or DENY_ALL explicitly"
-        )
+        raise ValueError("empty allowlist; use authorize_member_of or DENY_ALL explicitly")
     allowed: frozenset[str] = frozenset()
     for i in raw:
         if not isinstance(i, str):
@@ -192,9 +190,7 @@ def extract_spiffe_id(cert: x509.Certificate) -> str:
         san = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
         uris = san.value.get_values_for_type(x509.UniformResourceIdentifier)
     except x509.ExtensionNotFound:
-        raise TLSSetupError(
-            "SAN_MISSING", "peer certificate has no SAN extension"
-        ) from None
+        raise TLSSetupError("SAN_MISSING", "peer certificate has no SAN extension") from None
     except Exception as exc:
         raise TLSSetupError("SAN_PARSE_FAILED", type(exc).__name__) from None
 

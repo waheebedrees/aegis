@@ -20,8 +20,6 @@ from libs.proto.errors import (
     to_channel_error,
 )
 
-# ── One hierarchy ───────────────────────────────────────────────────
-
 
 def test_every_error_is_aegis():
     for cls in (
@@ -47,9 +45,7 @@ def test_stream_error_cannot_be_connection_scoped():
 
 def test_status_values_dense_and_unique():
     values = [s.value for s in Status]
-    assert values == list(range(len(values))), (
-        f"Status must be dense 0..N; got {values}"
-    )
+    assert values == list(range(len(values))), f"Status must be dense 0..N; got {values}"
 
 
 def test_status_no_duplicate_names():
@@ -114,8 +110,8 @@ def test_transport_codes_are_classified():
 
 
 def test_setup_codes_are_classified():
-    import libs.transport.identity.spiffe_authorizer as spiffe
-    import libs.transport.tls as tls
+    import libs.proto.tls.identity.spiffe_authorizer as spiffe
+    import libs.proto.tls as tls
 
     raised = (
         _codes_raised_by(tls.__file__, "TransportSetupError")

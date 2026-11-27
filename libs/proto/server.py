@@ -38,18 +38,19 @@ from libs.proto import (
     Mode,
     TLVEntry,
 )
-from libs.proto.codec import Codec, CodecRegistry
-from libs.proto.envelope import MESSAGE_REGISTRY
-from libs.proto.errors import ProtocolError, Status, error
-from libs.proto.hello import HELLO_REGISTRY
-from libs.transport.stream_session import Stream, StreamError, Transport
+from libs.proto.channel.envelope import MESSAGE_REGISTRY
+from libs.proto.channel.hello import HELLO_REGISTRY
+
+from libs.proto.codecs.codecs import Codec, CodecRegistry
+from libs.proto.errors import ProtocolError, Status, error, StreamError
+from libs.proto.stream.stream import Stream
+from libs.proto.stream.session import Transport
+
 
 log = logging.getLogger(__name__)
 
 
-Validator = Callable[
-    [Any], Any
-]  # returns the (possibly converted) value; raise to reject
+Validator = Callable[[Any], Any]  # returns the (possibly converted) value; raise to reject
 Handler = Callable[["ServerCall"], Awaitable[Any]]
 Next = Callable[["ServerCall"], Awaitable[Any]]
 Interceptor = Callable[["ServerCall", Next], Awaitable[Any]]
@@ -62,9 +63,7 @@ _MAX_DETAIL = 2048
 
 
 def _printable(s: object, limit: int) -> bool:
-    return (
-        isinstance(s, str) and 1 <= len(s) <= limit and all(" " < c <= "~" for c in s)
-    )
+    return isinstance(s, str) and 1 <= len(s) <= limit and all(" " < c <= "~" for c in s)
 
 
 @dataclass(frozen=True, slots=True)
@@ -97,9 +96,7 @@ class MethodDef:
             or not 1 <= self.max_message_bytes <= DEFAULT_MAX_MESSAGE_BYTES
         ):
             raise ValueError("max_message_bytes out of range")
-        if self.requires_capability is not None and not _printable(
-            self.requires_capability, 128
-        ):
+        if self.requires_capability is not None and not _printable(self.requires_capability, 128):
             raise ValueError("requires_capability must be printable ASCII <= 128")
         if type(self.idempotent) is not bool:
             raise TypeError("idempotent must be bool")
@@ -137,9 +134,7 @@ class ServiceDef:
             or not self.content_types
             or len(set(self.content_types)) != len(self.content_types)
         ):
-            raise ValueError(
-                "content_types must be a non-empty tuple without duplicates"
-            )
+            raise ValueError("content_types must be a non-empty tuple without duplicates")
         if (
             not isinstance(self.features, frozenset)
             or len(self.features) > 64
@@ -320,7 +315,7 @@ class ServerCall(_CallBase):
 
     async def recv(self, *, timeout: float | None = None) -> Message | None:
         self.check_deadline()
-        return await self.channel.recv(timeout=timeout)
+        return await self.channel.recv_message(timeout=timeout)
 
     async def send(self, value: Any, *, headers: tuple[TLVEntry, ...] = ()) -> None:
         self.check_deadline()
@@ -507,11 +502,7 @@ class Server:
 
     async def _invoke(self, call: ServerCall) -> Any:
         rem = call.remaining
-        budget = (
-            self._cfg.max_call_seconds
-            if rem is None
-            else min(rem, self._cfg.max_call_seconds)
-        )
+        budget = self._cfg.max_call_seconds if rem is None else min(rem, self._cfg.max_call_seconds)
         scope = asyncio.timeout(budget)
         try:
             async with scope:
@@ -535,9 +526,7 @@ class Server:
         try:
             m = svc.require_method(hello.method)
         except ProtocolError:
-            _cancel_with_status(
-                st, Status.NOT_FOUND, f"unknown method {hello.method!r}"[:80]
-            )
+            _cancel_with_status(st, Status.NOT_FOUND, f"unknown method {hello.method!r}"[:80])
             return
 
         if hello.mode is not m.mode:
@@ -566,7 +555,6 @@ class Server:
         ch = Channel(
             st,
             hello,
-            codec,
             role="acceptor",
             config=self._cfg.channel,
             deadline_at=deadline_at,
@@ -631,7 +619,6 @@ class Server:
                 hello,
                 role="acceptor",
                 config=self._cfg.channel,
-                codec=self._codecs.get(hello.content_type),
             )
             await ch.fail(status, detail)
             await ch.aclose()  # <-- drains the client's pending DATA+END, then closes
@@ -658,9 +645,7 @@ class Server:
             )
         ct = hello.content_type or OCTET_STREAM
         if ct not in svc.content_types:
-            return await self._reject(
-                ch, Status.UNSUPPORTED_MEDIA, ",".join(svc.content_types)
-            )
+            return await self._reject(ch, Status.UNSUPPORTED_MEDIA, ",".join(svc.content_types))
 
         call = ServerCall(
             ch,

@@ -13,6 +13,7 @@ from typing import TypeVar
 from libs.proto.errors import (
     DeadlineExceeded,
     Scope,
+    Status,
     StreamError,
 )
 
@@ -22,11 +23,7 @@ MAX_TIMEOUT_S = 24 * 3600.0
 
 
 def _validate(seconds: object, op: str) -> float:
-    if (
-        not isinstance(seconds, (int, float))
-        or not math.isfinite(seconds)
-        or seconds <= 0
-    ):
+    if not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds <= 0:
         raise StreamError("BAD_TIMEOUT", op, scope=Scope.CALLER)
     if seconds > MAX_TIMEOUT_S:
         raise StreamError("TIMEOUT_TOO_LARGE", op, scope=Scope.CALLER)
@@ -60,11 +57,7 @@ class Deadline:
         return math.isinf(self._at)
 
     def remaining(self) -> float:
-        return (
-            math.inf
-            if self.is_unbounded
-            else self._at - asyncio.get_running_loop().time()
-        )
+        return math.inf if self.is_unbounded else self._at - asyncio.get_running_loop().time()
 
     @property
     def expired(self) -> bool:
@@ -125,6 +118,7 @@ def effective_deadline(
         raise StreamError(
             "DEADLINE_AND_TIMEOUT",
             op,
+            status=Status.INVALID_ARGUMENT,  # ← classify as caller misuse
             scope=Scope.CALLER,
         )
     if deadline is not None:
@@ -135,4 +129,24 @@ def effective_deadline(
         d = Deadline.after(timeout, op=op)
     else:
         d = Deadline.after(default, op=op)
+    return d.min(_ambient.get())
+
+
+def resolve_deadline(
+    timeout: float | None,
+    *,
+    default: float,
+    op: str,
+) -> Deadline:
+    """Resolve a public timeout to a Deadline, clamped by any ambient scope.
+
+    Callers pass timeout= or nothing. No caller passes Deadline directly;
+    Deadline is an internal propagation mechanism.
+    """
+    if timeout is None:
+        d = Deadline.after(default, op=op)
+    elif not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise StreamError("BAD_TIMEOUT", op, scope=Scope.CALLER)
+    else:
+        d = Deadline.after(timeout, op=op)
     return d.min(_ambient.get())

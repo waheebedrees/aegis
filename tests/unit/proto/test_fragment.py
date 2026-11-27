@@ -3,7 +3,7 @@
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-from libs.proto.envelope import (
+from libs.proto.channel.envelope import (
     MAX_ENVELOPE_BYTES,
     PREFIX_LEN,
     Envelope,
@@ -13,8 +13,8 @@ from libs.proto.envelope import (
     encode_envelope,
 )
 from libs.proto.errors import ProtocolError, Status
-from libs.proto.fragment import Fragmenter, Reassembler
-from libs.proto.tlv import make_tlv
+from libs.proto.channel.fragment import Fragmenter, Reassembler
+from libs.proto.channel.tlv import make_tlv
 
 MIN_CHUNK = PREFIX_LEN + 64  # = 70, the Fragmenter floor
 

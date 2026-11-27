@@ -122,9 +122,7 @@ class AegisError(Exception):
         self.code = safe_text(code, 48)
         self.detail = safe_text(detail, 256)
         self.scope = scope
-        self.retryable = (
-            _is_retryable(self.status) if retryable is None else bool(retryable)
-        )
+        self.retryable = _is_retryable(self.status) if retryable is None else bool(retryable)
         self.notify = bool(notify)
         super().__init__(str(self))
 
@@ -186,11 +184,7 @@ class TLSSetupError(AegisError):
         status: Status | None = None,
         retryable: bool | None = None,
     ) -> None:
-        resolved = (
-            status
-            if status is not None
-            else self._CODE_STATUS.get(code, Status.INTERNAL)
-        )
+        resolved = status if status is not None else self._CODE_STATUS.get(code, Status.INTERNAL)
         super().__init__(
             resolved,
             code,
@@ -254,8 +248,8 @@ class TransportError(AegisError):
         "PING_CRASH": Status.INTERNAL,
         "EXPIRY_CRASH": Status.INTERNAL,
         "SPAWN_FAILED": Status.INTERNAL,
-        "HANDLER_ERROR": Status.INTERNAL,  # ← add
-        "HANDLER_CRASH": Status.INTERNAL,  # ← add
+        "HANDLER_ERROR": Status.INTERNAL,
+        "HANDLER_CRASH": Status.INTERNAL,
     }
 
     def __init__(
@@ -267,11 +261,7 @@ class TransportError(AegisError):
         notify: bool = True,
         retryable: bool | None = None,
     ) -> None:
-        resolved = (
-            status
-            if status is not None
-            else self._CODE_STATUS.get(code, Status.INTERNAL)
-        )
+        resolved = status if status is not None else self._CODE_STATUS.get(code, Status.INTERNAL)
         super().__init__(
             resolved,
             code,
@@ -327,6 +317,7 @@ class StreamError(AegisError):
         "RECV_TIMEOUT": Status.DEADLINE_EXCEEDED,
         "CREDIT_TIMEOUT": Status.DEADLINE_EXCEEDED,
         "ACCEPT_TIMEOUT": Status.DEADLINE_EXCEEDED,
+        "OPEN_TIMEOUT": Status.DEADLINE_EXCEEDED,
         # Peer / cancellation
         "RESET": Status.CANCELLED,
         "PEER_CLOSE": Status.UNAVAILABLE,
@@ -345,6 +336,11 @@ class StreamError(AegisError):
         "SIGN_FAILED": Status.INTERNAL,
         "BAD_MAC": Status.INTERNAL,
         "BAD_SIGNER": Status.INTERNAL,
+        "READ_CLOSED": Status.UNAVAILABLE,
+        "WRITE_CLOSED": Status.UNAVAILABLE,
+        "PEER_CLOSE": Status.UNAVAILABLE,
+        "CONN_CLOSED": Status.UNAVAILABLE,
+        "CONNECTION_LOST": Status.UNAVAILABLE,
     }
 
     def __init__(
@@ -357,14 +353,8 @@ class StreamError(AegisError):
         retryable: bool | None = None,
     ) -> None:
         if scope is Scope.CONNECTION:
-            raise ValueError(
-                "StreamError cannot have CONNECTION scope; use TransportError"
-            )
-        resolved = (
-            status
-            if status is not None
-            else self._CODE_STATUS.get(code, Status.INTERNAL)
-        )
+            raise ValueError("StreamError cannot have CONNECTION scope; use TransportError")
+        resolved = status if status is not None else self._CODE_STATUS.get(code, Status.INTERNAL)
         super().__init__(
             resolved,
             code,

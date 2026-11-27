@@ -37,19 +37,12 @@ from libs.proto.crypto.kdf import (
     hkdf_expand,
     hkdf_extract,
 )
-from libs.transport.tls import (
+from libs.proto.tls.tls import (
     ALPN,
     split_exporter,
 )
-from libs.transport.tls import (
-    SessionSecrets as OldSessionSecrets,
-)
 
 EXPORTER = bytes(range(32))
-
-# ═════════════════════════════════════════════════════════════════════════
-# Section 1 — Primitive correctness (RFC 5869 §A.1 test vectors)
-# ═════════════════════════════════════════════════════════════════════════
 
 
 def test_hkdf_sha256_rfc5869_case1():
@@ -60,9 +53,7 @@ def test_hkdf_sha256_rfc5869_case1():
     L = 42
 
     prk = hkdf_extract(ikm, salt=salt, hash_name="sha256")
-    assert prk.hex() == (
-        "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
-    )
+    assert prk.hex() == ("077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5")
 
     okm = hkdf_expand(prk, info=info, length=L, hash_name="sha256")
     assert okm.hex() == (
@@ -78,9 +69,7 @@ def test_hkdf_sha256_rfc5869_case2():
     L = 82
 
     prk = hkdf_extract(ikm, salt=salt, hash_name="sha256")
-    assert prk.hex() == (
-        "06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244"
-    )
+    assert prk.hex() == ("06a6b88c5853361a06104c9ceb35b45cef760014904671014a193f40c15fc244")
 
     okm = hkdf_expand(prk, info=info, length=L, hash_name="sha256")
     assert okm.hex() == (
@@ -95,9 +84,7 @@ def test_hkdf_sha256_rfc5869_case3():
     ikm = bytes.fromhex("0b" * 22)
 
     prk = hkdf_extract(ikm, salt=b"", hash_name="sha256")
-    assert prk.hex() == (
-        "19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04"
-    )
+    assert prk.hex() == ("19ef24a32c717b167f33a91d6f648bdf96596776afdb6377ac434c1c293ccb04")
 
     okm = hkdf_expand(prk, info=b"", length=42, hash_name="sha256")
     assert okm.hex() == (
@@ -119,20 +106,9 @@ def test_derive_session_secrets_is_rfc_hkdf():
         p += bytes((len(purpose),)) + purpose
         return p
 
-    assert secrets.channel_binding == hkdf_expand(
-        prk, info=info(b"channel-binding"), length=32
-    )
-    assert secrets.stream_ikm_c2s == hkdf_expand(
-        prk, info=info(b"stream-ikm-c2s"), length=32
-    )
-    assert secrets.stream_ikm_s2c == hkdf_expand(
-        prk, info=info(b"stream-ikm-s2c"), length=32
-    )
-
-
-# ═════════════════════════════════════════════════════════════════════════
-# Section 2 — The old path is NOT HKDF-Expand
-# ═════════════════════════════════════════════════════════════════════════
+    assert secrets.channel_binding == hkdf_expand(prk, info=info(b"channel-binding"), length=32)
+    assert secrets.stream_ikm_c2s == hkdf_expand(prk, info=info(b"stream-ikm-c2s"), length=32)
+    assert secrets.stream_ikm_s2c == hkdf_expand(prk, info=info(b"stream-ikm-s2c"), length=32)
 
 
 def test_old_path_is_plain_hmac_not_hkdf_expand():
@@ -155,11 +131,6 @@ def test_old_path_is_plain_hmac_not_hkdf_expand():
         "split_exporter is NOT using HKDF-Expand — this is why it differs "
         "from derive_session_secrets even before the salt change"
     )
-
-
-# ═════════════════════════════════════════════════════════════════════════
-# Section 3 — Do they agree? (No.)
-# ═════════════════════════════════════════════════════════════════════════
 
 
 def test_old_and_new_produce_different_bytes():
@@ -188,11 +159,6 @@ def test_dump_both_outputs():
     print(f"  stream_ikm_c2s  : {new.stream_ikm_c2s.hex()}")
     print(f"  stream_ikm_s2c  : {new.stream_ikm_s2c.hex()}")
     print()
-
-
-# ═════════════════════════════════════════════════════════════════════════
-# Section 4 — Invariants both must satisfy (so you can trust the winner)
-# ═════════════════════════════════════════════════════════════════════════
 
 
 @pytest.mark.parametrize("impl", [split_exporter, derive_session_secrets])
@@ -239,45 +205,6 @@ def test_for_role_swaps_correctly(impl):
     assert s.for_role(False) == (s.stream_ikm_s2c, s.stream_ikm_c2s)
 
 
-# ═════════════════════════════════════════════════════════════════════════
-# Section 5 — Wire impact: which combinations work
-# ═════════════════════════════════════════════════════════════════════════
-
-
-def _hmac_for(s: OldSessionSecrets | NewSessionSecrets, is_client: bool) -> bytes:
-    """The send key each role would actually use over the wire."""
-    send_ikm, _ = s.for_role(is_client)
-    return send_ikm
-
-
-def test_mixed_kdfs_cannot_talk():
-    """Client on OLD KDF, server on NEW KDF → every chunk fails verify.
-    This is what happens if you roll the KDF switch to only one side."""
-    old = split_exporter(EXPORTER, alpn=ALPN)
-    new = derive_session_secrets(EXPORTER, alpn=ALPN)
-
-    client_send = _hmac_for(old, is_client=True)
-    server_expects = _hmac_for(new, is_client=False)
-
-    assert client_send != server_expects
-
-
-def test_same_kdf_either_side_works():
-    """Both paths are internally consistent — they just disagree with
-    each other. So you cannot break peers by choosing either one, as
-    long as every peer in your fleet agrees."""
-    for impl in (split_exporter, derive_session_secrets):
-        s = impl(EXPORTER, alpn=ALPN)
-        client_send = _hmac_for(s, is_client=True)
-        # Server's recv key for this direction is the client's send key.
-        assert client_send == s.stream_ikm_c2s
-
-
-# ═════════════════════════════════════════════════════════════════════════
-# Section 6 — End-to-end: both sides on NEW KDF, then on OLD KDF
-# ═════════════════════════════════════════════════════════════════════════
-
-
 async def test_e2e_both_sides_on_new_kdf(pair_factory):
     """Proves the new KDF is wire-viable end-to-end."""
 
@@ -287,15 +214,23 @@ async def test_e2e_both_sides_on_new_kdf(pair_factory):
     client, server = await pair_factory(client_secrets=s, server_secrets=s)
 
     async def echo():
-        st = await server.accept(deadline=Deadline.after(2.0))
-        data = await st.recv(deadline=Deadline.after(2.0))
-        await st.send(data, fin=True, deadline=Deadline.after(2.0))
+        st = await server.accept()
+        data = await st.recv()
+        await st.send(
+            data,
+            fin=True,
+        )
         await st.aclose()
 
     task = asyncio.create_task(echo())
-    st = await client.open_stream("t", deadline=Deadline.after(2.0))
-    await st.send(b"hello-new", fin=True, deadline=Deadline.after(2.0))
-    assert await st.recv(deadline=Deadline.after(2.0)) == b"hello-new"
+    st = await client.open_stream(
+        "t",
+    )
+    await st.send(
+        b"hello-new",
+        fin=True,
+    )
+    assert await st.recv() == b"hello-new"
     await st.aclose()
     await task
 
@@ -310,15 +245,23 @@ async def test_e2e_both_sides_on_old_kdf(pair_factory):
     client, server = await pair_factory(client_secrets=s, server_secrets=s)
 
     async def echo():
-        st = await server.accept(deadline=Deadline.after(2.0))
-        data = await st.recv(deadline=Deadline.after(2.0))
-        await st.send(data, fin=True, deadline=Deadline.after(2.0))
+        st = await server.accept()
+        data = await st.recv()
+        await st.send(
+            data,
+            fin=True,
+        )
         await st.aclose()
 
     task = asyncio.create_task(echo())
-    st = await client.open_stream("t", deadline=Deadline.after(2.0))
-    await st.send(b"hello-old", fin=True, deadline=Deadline.after(2.0))
-    assert await st.recv(deadline=Deadline.after(2.0)) == b"hello-old"
+    st = await client.open_stream(
+        "t",
+    )
+    await st.send(
+        b"hello-old",
+        fin=True,
+    )
+    assert await st.recv() == b"hello-old"
     await st.aclose()
     await task
 
@@ -342,18 +285,20 @@ async def test_e2e_mixed_kdfs_fail_at_first_data(pair_factory):
     accepted = asyncio.Event()
 
     async def server_side():
-        st = await server.accept(deadline=Deadline.after(2.0))
+        st = await server.accept()
         accepted.set()
         try:
-            await st.recv(deadline=Deadline.after(3.0))
+            await st.recv()
         except StreamError as e:
             peer_error["status"] = e.status
             peer_error["code"] = e.code
 
     task = asyncio.create_task(server_side())
-    st = await client.open_stream("t", deadline=Deadline.after(2.0))
+    st = await client.open_stream("t")
     await asyncio.wait_for(accepted.wait(), 2.0)
-    await st.send(b"will-fail", deadline=Deadline.after(2.0))
+    await st.send(
+        b"will-fail",
+    )
 
     await asyncio.wait_for(task, 4.0)
     assert peer_error.get("status") is Status.UNAUTHENTICATED

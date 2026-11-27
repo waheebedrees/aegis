@@ -303,9 +303,7 @@ class Permit:
         elif inspect.isawaitable(fn):
             result = await fn
         else:
-            raise TypeError(
-                f"execute expects a callable or awaitable, got {type(fn).__name__}"
-            )
+            raise TypeError(f"execute expects a callable or awaitable, got {type(fn).__name__}")
 
         cost = settle(result)
         if inspect.iscoroutine(cost) or inspect.isawaitable(cost):

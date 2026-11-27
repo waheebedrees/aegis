@@ -23,9 +23,7 @@ def _resolve_hash(hash_name: str) -> tuple[str, int]:
 
     digest_size = probe.digest_size
     if type(digest_size) is not int or digest_size <= 0:
-        raise ValueError(
-            f"hash algorithm does not produce a fixed positive digest: {hash_name!r}"
-        )
+        raise ValueError(f"hash algorithm does not produce a fixed positive digest: {hash_name!r}")
 
     return hash_name, digest_size
 

@@ -38,9 +38,10 @@ dev = [
 
 
 
-# [tool.ruff]
-# target-version = "py311"
-# line-length = 100
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+src = ["libs", "tests"]
 
 [tool.mypy]
 python_version = "3.11"
@@ -60,11 +61,6 @@ exclude = [
   "config/node-*.toml",
   "**/__pycache__",
 ]
-
-[tool.ruff]
-target-version = "py313"
-line-length = 88
-src = ["libs", "tests"]
 
 [tool.ruff.lint]
 # Start conservative; expand later.
@@ -96,4 +92,8 @@ indent-style = "space"
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-
+markers = [
+    "integration: requires real sockets + PKI material",
+    "slow: wall-clock sensitive",
+]
+filterwarnings = ["error::RuntimeWarning"]   # catches un-awaited coroutines in teardown

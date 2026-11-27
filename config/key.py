@@ -2,6 +2,7 @@ from __future__ import annotations
 import base64
 import enum
 import re
+import ssl
 import tomllib
 from typing import Literal
 from pathlib import Path
@@ -20,38 +21,7 @@ KEY_BYTES = 32
 SEED_BYTES = 32
 _B54_PREFIX = "base64:"
 
-
-def log(**kwargs):
-    print(f"{kwargs}")
-
-
-_PEER_NAME = re.compile(r"[a-z][a-z0-9._-]{0,31}")
-
-
-def _host_port(t: Mapping[str, Any], where: str) -> tuple[str, int]:
-    return (
-        text(t["host"], f"{where}.host", 253),
-        integer(t["port"], f"{where}.port", 1, 65535),
-    )
-
-
-def _spiffe(value: Any, where: str, *, pattern: bool = False) -> str:
-    s = text(value, where)
-    if not s.startswith("spiffe://") or len(s) <= len("spiffe://"):
-        raise ConfigError(f"{where}: expected a spiffe:// identity")
-    if (
-        any(c.isspace() for c in s)
-        or "/../" in s
-        or "/./" in s
-        or s.endswith(("/..", "/."))
-    ):
-        raise ConfigError(f"{where}: illegal path segment")
-    stars = s.count("*")
-    if stars and not (pattern and stars == 1 and s.endswith("/*")):
-        raise ConfigError(
-            f"{where}: wildcard only allowed as a trailing '/*' in patterns"
-        )
-    return s
+SPIFFE_URI_PREFIX = "spiffe://"
 
 
 class ConfigError(Exception):
@@ -64,9 +34,7 @@ class ConfigError(Exception):
 
 def _require_32(raw: bytes) -> bytes:
     if len(raw) != KEY_BYTES:
-        raise ValueError(
-            f"ed25519 public key must be {KEY_BYTES} bytes, got {len(raw)}"
-        )
+        raise ValueError(f"ed25519 public key must be {KEY_BYTES} bytes, got {len(raw)}")
     return raw
 
 
@@ -94,9 +62,7 @@ def _decode_inline(s: str, where: str) -> bytes:
     )
 
 
-def file_path(
-    path: Path | str, *, base: Path | str | None = None, must_exist: bool = True
-) -> Path:
+def file_path(path: Path | str, *, base: Path | str | None = None, must_exist: bool = True) -> Path:
 
     path = Path(str(path))
     path = path.resolve()
@@ -115,9 +81,7 @@ def load_file(source: str | bytes | Path, base: Path | str | None = None) -> byt
         return _require_32(source)
 
     s = str(source)
-    look_like_path = (
-        isinstance(source, Path) or s.endswith(PATH_HINTS) or "/" in s or "\\" in s
-    )
+    look_like_path = isinstance(source, Path) or s.endswith(PATH_HINTS) or "/" in s or "\\" in s
 
     if look_like_path:
         p = file_path(s, base=base)
@@ -163,78 +127,6 @@ def thumbprint(raw) -> str:
     return hashlib.sha256(data=raw).hexdigest()
 
 
-def table(
-    value: Any,
-    where: str,
-    required: Iterable[str] = (),
-    optional: Iterable[str] = (),
-) -> Mapping[str, Any]:
-    if not isinstance(value, Mapping):
-        raise ConfigError(f"{where}: expected a table")
-    required, optional = set(required), set(optional)
-    keys = set(value)
-    if missing := required - keys:
-        raise ConfigError(f"{where}: missing {sorted(missing)}")
-    if unknown := keys - required - optional:
-        raise ConfigError(f"{where}: unknown {sorted(unknown)}")
-    return value
-
-
-def items(value: Any, where: str, max_items: int = 256) -> list:
-    if not isinstance(value, list) or len(value) > max_items:
-        raise ConfigError(f"{where}: expected a list of at most {max_items} items")
-    return value
-
-
-def tables(
-    value: Any,
-    where: str,
-    required: Iterable[str],
-    optional: Iterable[str] = (),
-    max_items: int = 256,
-) -> list[Mapping[str, Any]]:
-    return [
-        table(v, f"{where}[{i}]", required, optional)
-        for i, v in enumerate(items(value, where, max_items))
-    ]
-
-
-def integer(value: Any, where: str, lo: int = 0, hi: int = 2**53) -> int:
-    if type(value) is not int or not lo <= value <= hi:
-        raise ConfigError(f"{where}: expected an integer in {lo}..{hi}")
-    return value
-
-
-def number(value: Any, where: str, lo: float, hi: float) -> float:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, (int, float))
-        or not lo <= value <= hi
-    ):
-        raise ConfigError(f"{where}: expected a number in {lo}..{hi}")
-    return float(value)
-
-
-def text(value: Any, where: str, max_len: int = 512) -> str:
-    if not isinstance(value, str) or not 1 <= len(value) <= max_len:
-        raise ConfigError(
-            f"{where}: expected a non-empty string of at most {max_len} chars"
-        )
-    return value
-
-
-def texts(value: Any, where: str, max_items: int = 256) -> list[str]:
-    return [
-        text(v, f"{where}[{i}]") for i, v in enumerate(items(value, where, max_items))
-    ]
-
-
-class NodeRole(str, enum.Enum):
-    GOVERNOR = "governor"
-    AGENT = "agent"
-    GATEWAY = "gateway"
-
-
 class Listen(BaseModel):
     host: str
     port: int
@@ -257,10 +149,10 @@ class TLS(BaseModel):
     cert_file: str
 
 
-class NodeConifg(BaseModel):
+class NodeSpec(BaseModel):
     version: int
     environment: str
-    seed_file: Path | None
+    seed_file: Path
     path: Path | None
     listen: Listen
     tls: TLS
@@ -288,12 +180,36 @@ class NodeConifg(BaseModel):
     def host(self):
         return self.listen.host
 
+    @property
+    def name(self):
+        return self.tls.role
+
+    @property
+    def role(self):
+        return self.tls.role
+
+    @property
+    def node_spiffe(self):
+        return f"{SPIFFE_URI_PREFIX}{self.tls.trust_domains}"
+
     @classmethod
-    def from_toml(cls, doc: dict) -> "NodeConifg":
-        return NodeConifg.model_validate(doc)
+    def from_toml(cls, doc: dict) -> "NodeSpec":
+        return NodeSpec.model_validate(doc)
 
     def load_seed(self) -> bytes:
         return load_seed(self.seed_file)
+
+    def get_node_spiffe_id(self, name):
+        spiffe_id = self.peers.get(name)
+        if spiffe_id is None:
+            raise ValueError("spiffe_id not register")
+        return spiffe_id.spiffe_id
+
+    def get_endpoint_for(self, name):
+        endpoint = self.peers.get(name)
+        if endpoint is None:
+            raise ValueError("endpoint not register")
+        return endpoint
 
 
 def load_node_config(path: str | Path):
@@ -338,21 +254,3 @@ cnf = "cnf"
 """
     )
 )
-
-
-path = Path(r"D:\githubWork\aegis\data\config\secrets\enrollment\enrollment.seed")
-path = Path(r"D:\githubWork\aegis\data\config\secrets\worker-1\worker-1.pub")
-
-confg = NodeConifg.from_toml(toml)
-
-log(t=confg.load_seed())
-log(confg=confg)
-
-# log(load=load_file(path))
-# log(raw_b64=encode(load_file(path), 'raw_b64'))
-# log(hex=encode(load_file(path), 'hex'))
-# log(encode=encode(load_file(path), 'tagged1'))
-# log(has=thumbprint(load_file(path)))
-
-
-# log(lbyte_encode_=load_file(encode(load_file(path))))

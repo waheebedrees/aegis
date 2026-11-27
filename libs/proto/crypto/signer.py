@@ -22,9 +22,7 @@ class StreamSigner(Protocol):
 
     def sign(self, stream_id: int, seq: int, fin: bool, data: bytes) -> bytes: ...
 
-    def verify(
-        self, stream_id: int, seq: int, fin: bool, data: bytes, mac: bytes
-    ) -> None: ...
+    def verify(self, stream_id: int, seq: int, fin: bool, data: bytes, mac: bytes) -> None: ...
 
 
 class HmacStreamSigner:
@@ -58,9 +56,7 @@ class HmacStreamSigner:
     def sign(self, stream_id: int, seq: int, fin: bool, data: bytes) -> bytes:
         return self._mac(self._send_key, stream_id, seq, fin, data)
 
-    def verify(
-        self, stream_id: int, seq: int, fin: bool, data: bytes, mac: bytes
-    ) -> None:
+    def verify(self, stream_id: int, seq: int, fin: bool, data: bytes, mac: bytes) -> None:
         expected = self._mac(self._recv_key, stream_id, seq, fin, data)
         if not hmac.compare_digest(expected, mac):
             raise StreamError("MAC_MISMATCH", str(stream_id))

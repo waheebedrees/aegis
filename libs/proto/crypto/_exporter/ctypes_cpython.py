@@ -385,9 +385,7 @@ def _sanity_check_ssl(ptr: int) -> None:
                 f"SSL_get_version failed on extracted pointer: {e}",
             ) from e
         if not version:
-            raise ChannelBindingError(
-                "SSL_PTR_INVALID", "SSL_get_version returned NULL"
-            )
+            raise ChannelBindingError("SSL_PTR_INVALID", "SSL_get_version returned NULL")
 
     # SSL_get_shutdown: non-zero once shutdown has been initiated.
     # https://www.openssl.org/docs/man3.0/man3/SSL_get_shutdown.html
@@ -645,9 +643,7 @@ def self_tests():
         h.update(data)
         return h.finalize()
 
-    def _hkdf_expand_label(
-        hash_alg, secret, label: bytes, ctx_hash: bytes, out_len: int
-    ) -> bytes:
+    def _hkdf_expand_label(hash_alg, secret, label: bytes, ctx_hash: bytes, out_len: int) -> bytes:
         full_label = b"tls13 " + label
         if len(full_label) > 255:
             raise ValueError("label too long")
@@ -678,9 +674,7 @@ def self_tests():
     ) -> bytes:
         hash_len = hash_algo.digest_size
         empty_hash = _hash(hash_algo, b"")
-        derived = _hkdf_expand_label(
-            hash_algo, exporter_master_secret, label, empty_hash, hash_len
-        )
+        derived = _hkdf_expand_label(hash_algo, exporter_master_secret, label, empty_hash, hash_len)
         ctx_hash = _hash(hash_algo, context)
         return _hkdf_expand_label(hash_algo, derived, b"exporter", ctx_hash, length)
 
@@ -714,9 +708,7 @@ def self_tests():
             )
         return cert_path, key_path
 
-    def make_ctx(
-        server_keylog: str, client_keylog: str
-    ) -> tuple[ssl.SSLContext, ssl.SSLContext]:
+    def make_ctx(server_keylog: str, client_keylog: str) -> tuple[ssl.SSLContext, ssl.SSLContext]:
         cert, key = make_self_signed()
 
         def mk(proto, keylog):
@@ -862,9 +854,7 @@ def self_tests():
         with TLSSession() as s:
             cb = native_exporter(s.client_sock)
         assert isinstance(cb, bytes), f"expected bytes, got {type(cb).__name__}"
-        assert len(cb) == RFC9266_LENGTH == 32, (
-            f"expected {RFC9266_LENGTH} bytes, got {len(cb)}"
-        )
+        assert len(cb) == RFC9266_LENGTH == 32, f"expected {RFC9266_LENGTH} bytes, got {len(cb)}"
 
     def test_before_handshake_raises():
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -936,9 +926,7 @@ def self_tests():
             print(f"  expected (computed): {expected.hex()}")
             print(f"  actual (client):     {actual_client.hex()}")
             print(f"  actual (server):     {actual_server.hex()}")
-            print(
-                f"  match:               {expected == actual_client == actual_server}"
-            )
+            print(f"  match:               {expected == actual_client == actual_server}")
             assert actual_client == expected, (
                 f"native_exporter produced the WRONG exporter value.\n"
                 f"  expected (RFC 8446 derivation): {expected.hex()}\n"
@@ -1042,17 +1030,13 @@ def self_tests():
         srv.close()
 
         assert len(server_cbs) == 2, f"server saw {len(server_cbs)} connections"
-        for i, (cb_cli, cb_srv) in enumerate(
-            zip(client_outputs, server_cbs, strict=False)
-        ):
+        for i, (cb_cli, cb_srv) in enumerate(zip(client_outputs, server_cbs, strict=False)):
             assert cb_cli == cb_srv, (
                 f"process boundary broke CB agreement on connection {i}:\n"
                 f"  client: {cb_cli.hex()}\n"
                 f"  server: {cb_srv.hex()}"
             )
-        assert client_outputs[0] != client_outputs[1], (
-            "two separate clients produced the same CB"
-        )
+        assert client_outputs[0] != client_outputs[1], "two separate clients produced the same CB"
 
     def test_asyncio_ssl_object_matches_rfc8446():
         fd, keylog = tempfile.mkstemp(prefix="cb-keylog")
@@ -1102,9 +1086,7 @@ def self_tests():
             assert ems, "no EXPORTER_SECRET in keylog"
 
             h = hashes.SHA384() if "SHA384" in got["cipher"] else hashes.SHA256()
-            expected = rfc8446_exporter(
-                ems, RFC9266_LABEL, RFC9266_CONTEXT, RFC9266_LENGTH, h
-            )
+            expected = rfc8446_exporter(ems, RFC9266_LABEL, RFC9266_CONTEXT, RFC9266_LENGTH, h)
             actual_client = got["client"]
             actual_server = got["server"]
             cipher_name = got["cipher"]
@@ -1114,9 +1096,7 @@ def self_tests():
             print(f"  expected (computed): {expected.hex()}")
             print(f"  actual (client):     {actual_client.hex()}")
             print(f"  actual (server):     {actual_server.hex()}")
-            print(
-                f"  match:               {expected == actual_client == actual_server}"
-            )
+            print(f"  match:               {expected == actual_client == actual_server}")
 
             assert actual_client == expected, (
                 f"native_exporter produced the WRONG exporter value.\n"

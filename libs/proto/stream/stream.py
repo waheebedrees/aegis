@@ -16,12 +16,10 @@ import asyncio
 import enum
 import time
 from collections import deque
-from typing import Protocol, TypeGuard, runtime_checkable
+from typing import TypeGuard
 
 from libs.proto.crypto.signer import StreamSigner
-from libs.proto.deadline import Deadline, effective_deadline
 from libs.proto.errors import (
-    AegisError,
     ProtocolViolation,
     Scope,
     Status,
@@ -29,19 +27,19 @@ from libs.proto.errors import (
     TransportError,
     safe_text,
 )
+
+from libs.proto.stream.port import SessionHost
+from libs.proto.stream.config import ChannelInfo, MAC_LEN
+
 from libs.transport.frame import (
     FIXED_OVERHEAD,
     MAX_CHUNK_BYTES,
     MAX_SEQ,
-    STREAM_MAC_BYTES,
-    Frame,
     StreamChunk,
     make_stream_data,
 )
 
 __all__ = ["MAC_LEN", "Stream", "StreamState"]
-
-MAC_LEN = STREAM_MAC_BYTES
 
 
 class StreamState(enum.Enum):
@@ -50,62 +48,6 @@ class StreamState(enum.Enum):
     HALF_CLOSED_REMOTE = "half_closed_remote"
     CLOSED = "closed"
     RESET = "reset"
-
-
-@runtime_checkable
-class SessionHost(Protocol):
-    """Shared bridge from session subcomponents (ControlPlane, StreamMultiplexer,
-    Stream) back into Session."""
-
-    @property
-    def peer_id(self) -> str: ...
-
-    @property
-    def channel_binding(self) -> bytes: ...
-
-    @property
-    def peer_max_frame(self) -> int: ...
-
-    @property
-    def op_timeout(self) -> float: ...
-
-    @property
-    def ping_interval(self) -> float: ...
-
-    @property
-    def stream_idle_timeout(self) -> float: ...
-
-    @property
-    def skew(self) -> float: ...
-
-    @property
-    def not_after(self) -> float: ...
-
-    @property
-    def tag(self) -> str: ...
-
-    @property
-    def stop_event(self) -> asyncio.Event: ...
-
-    @property
-    def is_stopping(self) -> bool: ...
-
-    @property
-    def close_error(self) -> TransportError | None: ...
-
-    async def write_frame(self, frame: Frame) -> bool: ...
-
-    def request_stop(self, err: TransportError) -> None: ...
-
-    def grant_window(self, stream: Stream, credits: int) -> None: ...
-
-    def on_progress(self, stream: Stream) -> None: ...
-
-    def reset(
-        self, stream: Stream, status: Status, reason: str, *, notify: bool
-    ) -> None: ...
-
-    def sweep_idle(self) -> bool: ...
 
 
 def is_int(value: object) -> TypeGuard[int]:
@@ -124,6 +66,7 @@ class Stream:
     """One bidirectional flow-controlled, authenticated stream."""
 
     __slots__ = (
+        "_channel",
         "_buf",
         "_host",
         "_kind",
@@ -149,11 +92,13 @@ class Stream:
         "_stream_id",
         "_touched",
         "_window",
+        "_opened_at",
     )
 
     def __init__(
         self,
         host: SessionHost,
+        channel: ChannelInfo,
         stream_id: int,
         *,
         kind: str,
@@ -167,6 +112,7 @@ class Stream:
     ) -> None:
 
         self._host = host
+        self._channel = channel
         self._stream_id = stream_id
         self._kind = kind
         self._peer_window = peer_window
@@ -196,6 +142,18 @@ class Stream:
 
         self._touched = time.monotonic()
         self._buf: deque[tuple[int, bytes, bool, bytes]] = deque()
+
+    @property
+    def opened_at(self) -> float:
+        return self._opened_at
+
+    @property
+    def channel(self) -> ChannelInfo:
+        return self._channel
+
+    @property
+    def peer_id(self) -> str:
+        return self._channel.peer_id
 
     @property
     def stream_id(self) -> int:
@@ -235,10 +193,6 @@ class Stream:
     @property
     def peer_window(self) -> int:
         return self._peer_window
-
-    @property
-    def opened_at(self) -> float:
-        return self._touched
 
     @property
     def max_chunk(self) -> int:
@@ -298,33 +252,6 @@ class Stream:
             f"kind={self._kind!r} state={self.state.value} status={self.status.name}>"
         )
 
-    async def _await_credit(self, n: int) -> None:
-        while self._send_sent - self._send_granted + n > self._peer_window:
-            self._check_sendable()
-            self._send_ev.clear()
-            if self._send_sent - self._send_granted + n <= self._peer_window:
-                return
-            await self._send_ev.wait()
-
-    async def _next_chunk(self) -> tuple[int, bytes, bool, bytes] | None:
-        while True:
-            if self._reset_status is not None:
-                raise StreamError(
-                    "RESET", self._reset_reason or "", status=self._reset_status
-                )
-            if self._buf:
-                # return self._buf[0]
-                return self._buf.popleft()  # atomic within the wait_for task
-
-            if self._remote_fin:
-                return None
-            if self._host.is_stopping:
-                raise self._conn_closed()
-            self._recv_ev.clear()
-            if self._buf or self._remote_fin or self._reset_status is not None:
-                continue
-            await self._recv_ev.wait()
-
     def _check_sendable(self) -> None:
         if self._reset_status is not None:
             raise StreamError(
@@ -341,24 +268,25 @@ class Stream:
         err = self._host.close_error
         if err is None:
             return StreamError("CONN_CLOSED")
-        if err.status is Status.OK:  # fix #6
+        if err.status is Status.OK:
             return StreamError("CONN_CLOSED", "local close")
         return StreamError("CONN_CLOSED", str(err), status=err.status)
+
+    async def send_final(
+        self,
+        data: bytes,
+        *,
+        timeout: float | None = None,
+    ) -> None:
+        await self.send(data, fin=True, timeout=timeout)
 
     async def send(
         self,
         data: bytes,
         *,
         fin: bool = False,
-        deadline: Deadline | float | None = None,
         timeout: float | None = None,
     ) -> None:
-        if isinstance(deadline, (float, int)):
-            deadline = Deadline.after(deadline)
-
-        d = effective_deadline(
-            deadline, timeout, default=self._host.op_timeout, op="send"
-        )
 
         if not is_bytes(data):
             raise StreamError(
@@ -393,12 +321,18 @@ class Stream:
                 scope=Scope.CALLER,
             )
 
-        await d.run(self._send_lock.acquire(), "send:lock")
-        try:
+        async with self._send_lock:
             self._check_sendable()
-            await d.run(self._await_credit(len(data)), "send:credit")
+            if timeout is None:
+                await self._await_credit(len(data))
+            else:
+                try:
+                    async with asyncio.timeout(timeout):
+                        await self._await_credit(len(data))
+                except asyncio.TimeoutError:
+                    raise StreamError("CREDIT_TIMEOUT", str(self.stream_id)) from None
+
             self._check_sendable()
-            d.check("send")
             seq = self._send_seq
             if seq > MAX_SEQ:
                 raise StreamError(
@@ -408,9 +342,9 @@ class Stream:
                 )
             try:
                 mac = self._signer.sign(self._stream_id, seq, fin, data)
-            except AegisError:
+            except StreamError:
                 raise
-            except Exception as exc:
+            except BaseException as exc:
                 raise StreamError(
                     "SIGN_FAILED",
                     type(exc).__name__,
@@ -434,45 +368,53 @@ class Stream:
                 written = await self._host.write_frame(frame)
             except asyncio.CancelledError:
                 self._host.request_stop(
-                    TransportError(
-                        "cancelled_during_write", status=Status.ABORTED, notify=False
-                    )
+                    TransportError("cancelled_during_write", status=Status.ABORTED, notify=False)
                 )
+
                 raise
             if not written:
                 raise self._conn_closed()
             self._host.on_progress(self)
 
-        finally:
-            self._send_lock.release()
+    async def recv_chunks(
+        self,
+        *,
+        timeout: float | None = None,
+    ) -> bytes | None:
+        out = bytearray()
+        while True:
+            d = await self.recv(timeout=timeout)
+            if d is None:
+                break
+            out.extend(d)
+        return bytes(out)
 
     async def recv(
         self,
         *,
-        deadline: Deadline | float | None = None,
         timeout: float | None = None,
     ) -> bytes | None:
         """Next verified chunk; None once the peer FINs and the buffer drains."""
-        if isinstance(deadline, (float, int)):
-            deadline = Deadline.after(deadline)
 
-        d = effective_deadline(
-            deadline, timeout, default=self._host.op_timeout, op="recv"
-        )
-        await d.run(self._recv_lock.acquire(), "recv:lock")
-        try:
-            head = await d.run(self._next_chunk(), "recv:wait")
+        async with self._recv_lock:
+            if timeout is None:
+                head = await self._next_chunk()
+            else:
+                try:
+                    async with asyncio.timeout(timeout):
+                        head = await self._next_chunk()
+                except asyncio.TimeoutError:
+                    raise StreamError("RECV_TIMEOUT", str(self.stream_id)) from None
+
             if head is None:
                 return None
 
             seq, data, fin, mac = head
             try:
-                mac = self._signer.verify(self._stream_id, seq, fin, data, mac)
+                self._signer.verify(self._stream_id, seq, fin, data, mac)
             except BaseException as exc:
-                self._host.reset(
-                    self, Status.UNAUTHENTICATED, "verify_failed", notify=True
-                )
-                if isinstance(exc, AegisError):
+                self._host.reset(self, Status.UNAUTHENTICATED, "verify_failed", notify=True)
+                if isinstance(exc, StreamError):
                     raise StreamError("VERIFY_FAILED", exc.code) from None
                 if isinstance(exc, Exception):
                     raise StreamError(
@@ -487,25 +429,48 @@ class Stream:
             self._touched = time.monotonic()
             self._host.grant_window(self, len(data))
             self._host.on_progress(self)
+            if fin and data == b"":
+                data = None
             return data
 
-        finally:
-            self._recv_lock.release()
+    async def _await_credit(self, n: int) -> None:
+        while self._send_sent - self._send_granted + n > self._peer_window:
+            self._check_sendable()
+            self._send_ev.clear()
+            if self._send_sent - self._send_granted + n <= self._peer_window:
+                return
+            await self._send_ev.wait()
+
+    async def _next_chunk(self) -> tuple[int, bytes, bool, bytes] | None:
+        while True:
+            if self._reset_status is not None:
+                raise StreamError("RESET", self._reset_reason or "", status=self._reset_status)
+            if self._buf:
+                return self._buf.popleft()  # atomic within the wait_for task
+
+            if self._remote_fin:
+                return None
+            if self._host.is_stopping:
+                raise self._conn_closed()
+            self._recv_ev.clear()
+            if self._buf or self._remote_fin or self._reset_status is not None:
+                continue
+            await self._recv_ev.wait()
 
     async def aclose(
         self,
         *,
         fin: bool = True,
-        deadline: Deadline | None = None,
         timeout: float | None = None,
     ) -> None:
-        if self.is_reset or self._host.is_stopping:
+        if self._reset_status is not None or self._host.is_stopping:
             return
+
         if fin and not self._send_fin:
             try:
-                await self.send(b"", fin=True, deadline=deadline, timeout=timeout)
+                await self.send(b"", fin=True, timeout=timeout)
                 return
-            except AegisError:
+            except StreamError:
                 pass  # fall through: fail-closed cancel
         if not self.is_reset and not self.recv_closed:
             self.cancel("closed")

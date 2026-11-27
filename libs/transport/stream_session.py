@@ -71,7 +71,7 @@ from libs.transport.frame import (
     parse_stream_data,
     parse_window_update,
 )
-from libs.transport.tls import TlsConnection
+from libs.proto.tls import TlsConnection
 
 log = logging.getLogger(__name__)
 
@@ -175,9 +175,7 @@ class StreamSigner(Protocol):
 
     def sign(self, stream_id: int, seq: int, fin: bool, data: bytes) -> bytes: ...
 
-    def verify(
-        self, stream_id: int, seq: int, fin: bool, data: bytes, mac: bytes
-    ) -> None: ...
+    def verify(self, stream_id: int, seq: int, fin: bool, data: bytes, mac: bytes) -> None: ...
 
 
 class HmacStreamSigner:
@@ -211,9 +209,7 @@ class HmacStreamSigner:
     def sign(self, stream_id: int, seq: int, fin: bool, data: bytes) -> bytes:
         return self._mac(self._send_key, stream_id, seq, fin, data)
 
-    def verify(
-        self, stream_id: int, seq: int, fin: bool, data: bytes, mac: bytes
-    ) -> None:
+    def verify(self, stream_id: int, seq: int, fin: bool, data: bytes, mac: bytes) -> None:
         expected = self._mac(self._recv_key, stream_id, seq, fin, data)
         if not hmac.compare_digest(expected, mac):
             raise StreamError("MAC_MISMATCH", str(stream_id))
@@ -235,21 +231,14 @@ class TransportConfig:
     def __post_init__(self) -> None:
         _bounded(self.max_frame, "max_frame", MIN_MAX_FRAME, MAX_FRAME_BYTES)
         _bounded(self.max_streams, "max_streams", 1, MAX_STREAMS)
-        _bounded(
-            self.stream_window, "stream_window", MIN_STREAM_WINDOW, MAX_STREAM_WINDOW
-        )
+        _bounded(self.stream_window, "stream_window", MIN_STREAM_WINDOW, MAX_STREAM_WINDOW)
         if self.max_streams * self.stream_window > MAX_BUFFERED:
             raise ValueError("max_streams * stream_window exceeds MAX_BUFFERED")
         if self.max_streams * PER_STREAM_OVERHEAD > MAX_STREAM_OVERHEAD:
-            raise ValueError(
-                "max_streams * per-stream OPEN metadata exceeds MAX_STREAM_OVERHEAD"
-            )
+            raise ValueError("max_streams * per-stream OPEN metadata exceeds MAX_STREAM_OVERHEAD")
         # A single maximal chunk must fit in our own advertised frame size,
         # otherwise the peer could never use the window we advertise.
-        if (
-            FIXED_OVERHEAD + MAC_LEN + 8 + min(self.stream_window, MAX_CHUNK_BYTES)
-            > self.max_frame
-        ):
+        if FIXED_OVERHEAD + MAC_LEN + 8 + min(self.stream_window, MAX_CHUNK_BYTES) > self.max_frame:
             raise ValueError("max_frame too small for stream_window")
         for name in (
             "handshake_timeout",
@@ -410,9 +399,7 @@ class Stream:
     def __repr__(self) -> str:
         return f"<Stream sid={self._sid} kind={self._kind!r} reset={self._reset!r}>"
 
-    async def send(
-        self, data: bytes, *, fin: bool = False, timeout: float | None = None
-    ) -> None:
+    async def send(self, data: bytes, *, fin: bool = False, timeout: float | None = None) -> None:
         if type(data) is not bytes:
             raise StreamError("BAD_DATA", type(data).__name__)
         if type(fin) is not bool:
@@ -452,9 +439,7 @@ class Stream:
             if type(mac) is not bytes or len(mac) != MAC_LEN:
                 raise StreamError("BAD_MAC")
 
-            frame = make_stream_data(
-                stream_id=self._sid, seq=seq, data=data, mac=mac, fin=fin
-            )
+            frame = make_stream_data(stream_id=self._sid, seq=seq, data=data, mac=mac, fin=fin)
 
             # Commit before the write. A failed write tears the whole
             # connection down, so no partial state can survive it.
@@ -638,9 +623,7 @@ class Transport:
         "_workers",
     )
 
-    def __init__(
-        self, tls: TlsConnection, config: TransportConfig, *, is_client: bool
-    ) -> None:
+    def __init__(self, tls: TlsConnection, config: TransportConfig, *, is_client: bool) -> None:
         if not isinstance(config, TransportConfig):
             raise TypeError("config must be a TransportConfig")
         if type(is_client) is not bool:
@@ -812,9 +795,9 @@ class Transport:
         skipped, so a cancel storm can never block or overflow accept()."""
         if self._is_client:
             raise StreamError("ROLE", "client does not accept streams")
-        deadline = (
-            None if timeout is None else asyncio.get_running_loop().time() + timeout
-        )
+        deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
+        log.info(f"accept={timeout=}, {deadline=}")
+
         while True:
             while self._pending:
                 sid, st = next(iter(self._pending.items()))
@@ -852,11 +835,7 @@ class Transport:
         For async work, push `frame` onto an asyncio.Queue and return.
         Unknown kinds are silently dropped (bounded rate, see _on_session_data).
         """
-        if (
-            not isinstance(kind, str)
-            or not (1 <= len(kind) <= 64)
-            or not kind.isascii()
-        ):
+        if not isinstance(kind, str) or not (1 <= len(kind) <= 64) or not kind.isascii():
             raise ValueError("kind must be 1..64 ASCII chars")
         if not callable(handler):
             raise TypeError("handler must be callable")
@@ -880,11 +859,7 @@ class Transport:
         """
         if self._stopping:
             return
-        if (
-            not isinstance(kind, str)
-            or not (1 <= len(kind) <= 64)
-            or not kind.isascii()
-        ):
+        if not isinstance(kind, str) or not (1 <= len(kind) <= 64) or not kind.isascii():
             raise ValueError("kind must be 1..64 ASCII chars")
         if not isinstance(body, (bytes, bytearray)) or len(body) > DATA_MAX_BODY - 66:
             raise ValueError("body too large")
@@ -1014,9 +989,7 @@ class Transport:
         try:
             while True:
                 try:
-                    await asyncio.wait_for(
-                        self._stop_ev.wait(), self._config.ping_interval
-                    )
+                    await asyncio.wait_for(self._stop_ev.wait(), self._config.ping_interval)
                 except TimeoutError:
                     pass
                 else:
@@ -1057,9 +1030,7 @@ class Transport:
                     sid, n = next(iter(self._credits.items()))
                     del self._credits[sid]
                     n = min(n, MAX_WINDOW_CREDIT)
-                    if not await self._write(
-                        make_window_update(stream_id=sid, credits=n)
-                    ):
+                    if not await self._write(make_window_update(stream_id=sid, credits=n)):
                         return
 
                 while self._session_out and not self._stopping:
@@ -1398,3 +1369,6 @@ class Transport:
         finally:
             # Unconditional: close()/wait_closed() can never hang.
             self._closed.set()
+
+
+Session = Transport

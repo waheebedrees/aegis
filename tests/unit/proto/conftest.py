@@ -14,8 +14,8 @@ import pytest
 from libs.proto.crypto.kdf import SessionSecrets
 from libs.proto.stream.session import Session, TransportConfig
 from libs.proto.stream.stream import Stream
-from libs.transport.tls import TlsConnection
-from tests.local_pki import PKI, NodeSpec
+from libs.proto.tls import TlsConnection
+from config.local_pki import PKI, NodeSpec
 
 sys.path.append(str(Path(__file__).parent.parent))
 
@@ -120,10 +120,18 @@ async def apair(
     servers: list[Session] = []
 
     async def handle(reader, writer):
-        conn = TlsConnection.wrap(reader, writer, adapter=server_node.server_adapter())
-        t = await Session.establish(conn, server_cfg, is_client=False)
-        servers.append(t)
+        try:
+            conn = TlsConnection.wrap(reader, writer, adapter=server_node.server_adapter())
+        except Exception:
+            writer.close()
+            return
+        try:
+            t = await Session.establish(conn, server_cfg, is_client=False)
+        except Exception:
+            writer.close()
+            return
 
+        servers.append(t)
         await accepted.put(t)
 
     server = await asyncio.start_server(
@@ -135,9 +143,7 @@ async def apair(
         endpoint.host, endpoint.port, ssl=client_node.client_ssl
     )
 
-    conn = TlsConnection.wrap(
-        reader, writer, adapter=client_node.client_adapter("server_node")
-    )
+    conn = TlsConnection.wrap(reader, writer, adapter=client_node.client_adapter("server_node"))
     client = await Session.establish(conn, client_cfg, is_client=True)
 
     try:
@@ -159,7 +165,6 @@ async def make_pair(
     client_handlers=None,
     server_handlers=None,
     data_handler=None,
-    authorize_stream=None,
 ):
     """Establish a real client↔server over 127.0.0.1. Returns
     (client, server, cleanup). Caller MUST `await cleanup()`."""
@@ -177,7 +182,6 @@ async def make_pair(
                 is_client=False,
                 handlers=server_handlers,
                 on_data=data_handler,
-                authorize_stream=authorize_stream,
             )
             if not server_box.done():
                 server_box.set_result(sess)
@@ -196,7 +200,6 @@ async def make_pair(
             is_client=True,
             handlers=client_handlers,
             on_data=data_handler,
-            authorize_stream=authorize_stream,
         )
         server_sess = await asyncio.wait_for(server_box, 3.0)
     except BaseException:
@@ -247,3 +250,9 @@ async def pair_factory():
 async def pair(pair_factory):
     """The common case: one client↔server pair."""
     return await pair_factory()
+
+
+@pytest.fixture
+async def cfg():
+    """The common case: one client↔server pair."""
+    return TransportConfig()

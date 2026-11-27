@@ -54,9 +54,7 @@ log = logging.getLogger("aegis.identity")
 
 ALPN = "aegis/v1"
 
-PrivateKeyTypes = (
-    ec.EllipticCurvePrivateKey | ed25519.Ed25519PrivateKey | rsa.RSAPrivateKey
-)
+PrivateKeyTypes = ec.EllipticCurvePrivateKey | ed25519.Ed25519PrivateKey | rsa.RSAPrivateKey
 PublicKeyTypes = ec.EllipticCurvePublicKey | ed25519.Ed25519PublicKey | rsa.RSAPublicKey
 
 
@@ -185,9 +183,7 @@ def _cert_to_pem(cert) -> bytes:
         raw = bytes(cert)
         if raw.startswith(b"-----BEGIN"):
             return raw
-        return x509.load_der_x509_certificate(raw).public_bytes(
-            serialization.Encoding.PEM
-        )
+        return x509.load_der_x509_certificate(raw).public_bytes(serialization.Encoding.PEM)
     for attr in ("pem", "to_pem"):
         val = getattr(cert, attr, None)
         if callable(val):
@@ -304,26 +300,20 @@ def _spiffe_id_from_svid(svid, leaf: x509.Certificate) -> SpiffeId:
     return _spiffe_id_from_cert(leaf)
 
 
-def _validate_leaf(
-    leaf: x509.Certificate, key: PrivateKeyTypes, now: datetime.datetime
-) -> None:
+def _validate_leaf(leaf: x509.Certificate, key: PrivateKeyTypes, now: datetime.datetime) -> None:
     skew = datetime.timedelta(seconds=5)
     if not (_cert_not_before(leaf) - skew <= now <= _cert_not_after(leaf) + skew):
         raise IdentityError("SVID_EXPIRED", _cert_not_after(leaf).isoformat())
     try:
         bc = leaf.extensions.get_extension_for_class(x509.BasicConstraints).value
         if bc.ca:
-            raise IdentityError(
-                "CA_CERT_FORBIDDEN", "leaf X.509-SVID must have CA=False"
-            )
+            raise IdentityError("CA_CERT_FORBIDDEN", "leaf X.509-SVID must have CA=False")
     except x509.ExtensionNotFound:
         pass
     if isinstance(key.public_key(), dsa.DSAPublicKey):
         raise IdentityError("UNSUPPORTED_KEY_TYPE", "DSA")
     if not _public_keys_equal(leaf.public_key(), key.public_key()):
-        raise IdentityError(
-            "SVID_KEY_MISMATCH", "private key does not match leaf certificate"
-        )
+        raise IdentityError("SVID_KEY_MISMATCH", "private key does not match leaf certificate")
 
 
 def _base_context(ctx: ssl.SSLContext) -> ssl.SSLContext:
@@ -344,9 +334,7 @@ def server_ctx(*, certfile: str, keyfile: str, cafile: str) -> ssl.SSLContext:
 
 def client_ctx(*, certfile: str, keyfile: str, cafile: str) -> ssl.SSLContext:
     ctx = _base_context(ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
-    ctx.check_hostname = (
-        False  # Identity is validated via SPIFFE URI SAN pinned in wrap()
-    )
+    ctx.check_hostname = False  # Identity is validated via SPIFFE URI SAN pinned in wrap()
     ctx.load_cert_chain(certfile=certfile, keyfile=keyfile)
     ctx.load_verify_locations(cafile=cafile)
     return ctx
@@ -417,9 +405,7 @@ class IdentitySnapshot:
         return self.spiffe.trust_domain
 
     @classmethod
-    def from_pem(
-        cls, cert_pem: bytes, key_pem: bytes, bundle_pem: bytes
-    ) -> IdentitySnapshot:
+    def from_pem(cls, cert_pem: bytes, key_pem: bytes, bundle_pem: bytes) -> IdentitySnapshot:
         certs = x509.load_pem_x509_certificates(cert_pem)
         if not certs:
             raise IdentityError("EMPTY_SVID_CHAIN", "")
@@ -565,9 +551,7 @@ def materialize(svid, bundles, *, out_dir: str) -> SVIDMaterial:
     key_path = os.path.join(out_dir, "svid.key")
     bundle_path = os.path.join(out_dir, "bundle.pem")
     chain_pem = b"".join(
-        x509.load_der_x509_certificate(snap.leaf_cert_der).public_bytes(
-            serialization.Encoding.PEM
-        )
+        x509.load_der_x509_certificate(snap.leaf_cert_der).public_bytes(serialization.Encoding.PEM)
         for _ in (0,)
     )
     # Reconstruct cert PEM from the SVID we just validated:
@@ -575,9 +559,7 @@ def materialize(svid, bundles, *, out_dir: str) -> SVIDMaterial:
     # is debug-only. Write leaf + anchors.
     _write_secure(cert_path, chain_pem, 0o600)
     _write_secure(key_path, _private_key_pem(snap.private_key), 0o600)
-    bundle_pem = b"".join(
-        a.public_bytes(serialization.Encoding.PEM) for a in snap.trust_anchors
-    )
+    bundle_pem = b"".join(a.public_bytes(serialization.Encoding.PEM) for a in snap.trust_anchors)
     _write_secure(bundle_path, bundle_pem, 0o644)
     return SVIDMaterial(
         spiffe_id=snap.spiffe_id,
@@ -606,9 +588,7 @@ def load(*, out_dir: str, socket_path: str | None = None) -> SVIDMaterial:
     if not out_dir:
         raise IdentityError("SVID_DIR_REQUIRED", "do not default to /tmp")
     client = _make_client(socket_path)
-    return materialize(
-        client.fetch_x509_svid(), client.fetch_x509_bundles(), out_dir=out_dir
-    )
+    return materialize(client.fetch_x509_svid(), client.fetch_x509_bundles(), out_dir=out_dir)
 
 
 OnSnapshot = Callable[[IdentitySnapshot], Awaitable[None] | None]
@@ -655,9 +635,7 @@ class SVIDWatcher:
             raise RuntimeError("watcher already started")
         self._stop.clear()
         self._loop = asyncio.get_running_loop()
-        self._thread = threading.Thread(
-            target=self._run, name="svid-watcher", daemon=True
-        )
+        self._thread = threading.Thread(target=self._run, name="svid-watcher", daemon=True)
         self._thread.start()
 
     async def stop(self, timeout: float = 5.0) -> None:
@@ -764,17 +742,13 @@ class IdentityService:
             return self._snapshot
 
     @classmethod
-    def from_pem(
-        cls, cert_pem: bytes, key_pem: bytes, bundle_pem: bytes
-    ) -> IdentityService:
+    def from_pem(cls, cert_pem: bytes, key_pem: bytes, bundle_pem: bytes) -> IdentityService:
         return cls(IdentitySnapshot.from_pem(cert_pem, key_pem, bundle_pem))
 
     @classmethod
     def fetch(cls, *, socket_path: str | None = None) -> IdentityService:
         client = _make_client(socket_path)
-        snap = IdentitySnapshot.from_workload(
-            client.fetch_x509_svid(), client.fetch_x509_bundles()
-        )
+        snap = IdentitySnapshot.from_workload(client.fetch_x509_svid(), client.fetch_x509_bundles())
         return cls(snap)
 
     def subscribe(self, fn: Callable[[IdentitySnapshot], None]) -> None:
@@ -857,9 +831,9 @@ class SSLContextHolder:
         key_file = os.path.join(tmpdir, "svid.key")
         bundle_file = os.path.join(tmpdir, "bundle.pem")
         try:
-            leaf_pem = x509.load_der_x509_certificate(
-                snapshot.leaf_cert_der
-            ).public_bytes(serialization.Encoding.PEM)
+            leaf_pem = x509.load_der_x509_certificate(snapshot.leaf_cert_der).public_bytes(
+                serialization.Encoding.PEM
+            )
             with open(
                 os.open(cert_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600),
                 "wb",

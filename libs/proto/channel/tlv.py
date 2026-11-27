@@ -13,7 +13,6 @@ with HeaderRegistry.extend() using tags >= 0x1000.
 
 from __future__ import annotations
 
-import enum
 import struct
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -21,36 +20,9 @@ from dataclasses import dataclass
 
 from libs.proto.errors import Status, error
 
-
-class MsgType(enum.IntEnum):
-    DATA = 1
-    END = 2
-    ERROR = 3
-    CONTROL = 4
-    CREDIT = 5
-
-
-class Scope(enum.Flag):
-    HELLO = enum.auto()  # ChannelHello extensions
-    MESSAGE = enum.auto()  # DATA envelopes (first fragment)
-    TRAILER = enum.auto()  # END / ERROR envelopes
-
-
-_SCOPE_FOR = {
-    MsgType.DATA: Scope.MESSAGE,
-    MsgType.END: Scope.TRAILER,
-    MsgType.ERROR: Scope.TRAILER,
-}
-
-
-def scope_for(mt: MsgType) -> Scope:
-    return _SCOPE_FOR[mt]
-
-
 __all__ = [
     "TLV_CRITICAL",
     "TLV_NONE",
-    "MsgType",
     "TLVEntry",
 ]
 
@@ -69,25 +41,37 @@ class TLVEntry:
     value: bytes
     critical: bool = False
 
-    @property
-    def flags(self) -> bool:
-        return bool(self.critical & TLV_CRITICAL)
-
     def __post_init__(self) -> None:
-        if not 1 <= int(self.tag) <= 0xFFFF:
-            raise ValueError("tag must be 1..65535")
-        if type(self.value) is not bytes or len(self.value) > 0xFFFF:
-            raise ValueError("value must be bytes <= 65535")
+        # Accept integer enums, but reject bools, floats, and numeric strings.
+        if (
+            not isinstance(self.tag, int)
+            or isinstance(self.tag, bool)
+            or not 1 <= self.tag <= 0xFFFF
+        ):
+            raise ValueError("tag must be an integer in 1..65535")
+
+        object.__setattr__(self, "tag", int(self.tag))
+
+        if type(self.value) is not bytes:
+            raise ValueError("value must be bytes")
+        if len(self.value) > _MAX_VALUE:
+            raise ValueError("value must be <= 65535 bytes")
         if type(self.critical) is not bool:
             raise ValueError("critical must be bool")
 
+    @property
+    def flags(self) -> int:
+        return TLV_CRITICAL if self.critical else TLV_NONE
 
-def make_tlv(tag: int, value: bytes, *, critical: bool = False) -> TLVEntry:
-    return TLVEntry(
-        int(tag),
-        critical=bool(TLV_CRITICAL if critical else TLV_NONE),
-        value=value,
-    )
+
+def make_tlv(
+    tag: int,
+    value: bytes,
+    *,
+    critical: bool = False,
+) -> TLVEntry:
+    # Do not silently coerce malformed inputs.
+    return TLVEntry(tag=tag, value=value, critical=critical)
 
 
 def encode_tlvs(entries: Mapping[int, TLVEntry] | Sequence[TLVEntry]) -> bytes:
@@ -159,6 +143,9 @@ def decode_tlvs(
         is_crit = bool(flags & TLV_CRITICAL)
         if is_crit and tag not in known_tags:
             raise error(Status.UNIMPLEMENTED, f"unknown critical tag 0x{tag:04x}")
-
-        out[tag] = TLVEntry(tag, value, bool(flags))
+        out[tag] = TLVEntry(
+            tag=tag,
+            value=value,
+            critical=is_crit,
+        )
     return out

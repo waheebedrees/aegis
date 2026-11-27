@@ -248,9 +248,7 @@ def _check_spiffe(s: str) -> str:
 
 def _require_32(raw: bytes) -> bytes:
     if len(raw) != KEY_BYTES:
-        raise ValueError(
-            f"ed25519 public key must be {KEY_BYTES} bytes, got {len(raw)}"
-        )
+        raise ValueError(f"ed25519 public key must be {KEY_BYTES} bytes, got {len(raw)}")
     return raw
 
 
@@ -372,9 +370,7 @@ def _render(doc: dict) -> str:
         "[policy]",
         f"max_depth = {p['max_depth']}",
         "models = [" + ", ".join(f'"{m}"' for m in p["models"]) + "]",
-        "peer_bound_tools = ["
-        + ", ".join(f'"{t}"' for t in p.get("peer_bound_tools", []))
-        + "]",
+        "peer_bound_tools = [" + ", ".join(f'"{t}"' for t in p.get("peer_bound_tools", [])) + "]",
         "edges = [",
     ]
     for e in p["edges"]:
@@ -518,12 +514,10 @@ def _version_callback(value: bool) -> None:
 @app.callback(invoke_without_command=True)
 def _main_callback(
     ctx: typer.Context,
-    file: Annotated[
-        Path, typer.Option("--file", help="Path to governance.toml")
-    ] = Path("config/governance.toml"),
-    verbose: Annotated[
-        bool, typer.Option("-v", "--verbose", help="Verbose diagnostics")
-    ] = False,
+    file: Annotated[Path, typer.Option("--file", help="Path to governance.toml")] = Path(
+        "config/governance.toml"
+    ),
+    verbose: Annotated[bool, typer.Option("-v", "--verbose", help="Verbose diagnostics")] = False,
     version: Annotated[
         bool,
         typer.Option(
@@ -550,15 +544,9 @@ def _main_callback(
 
 @app.command("gen-keys")
 def gen_keys(
-    directory: Annotated[Path, typer.Option("--dir", help="Key directory")] = Path(
-        "keys"
-    ),
-    agents: Annotated[
-        str, typer.Option("--agents", help="Comma-separated agent names")
-    ] = "",
-    force: Annotated[
-        bool, typer.Option("--force", help="Overwrite existing keys")
-    ] = False,
+    directory: Annotated[Path, typer.Option("--dir", help="Key directory")] = Path("keys"),
+    agents: Annotated[str, typer.Option("--agents", help="Comma-separated agent names")] = "",
+    force: Annotated[bool, typer.Option("--force", help="Overwrite existing keys")] = False,
     strict: Annotated[
         bool, typer.Option("--strict", help="Abort if any key already exists")
     ] = False,
@@ -601,9 +589,7 @@ def gen_keys(
 def init(
     issuer_key: Annotated[Path, typer.Option("--issuer-key", help="Issuer PUBLIC key")],
     issuer_spiffe: Annotated[str, typer.Option("--issuer-spiffe")],
-    enrollment_key: Annotated[
-        Path, typer.Option("--enrollment-key", help="Enrollment PUBLIC key")
-    ],
+    enrollment_key: Annotated[Path, typer.Option("--enrollment-key", help="Enrollment PUBLIC key")],
     not_before: Annotated[str, typer.Option("--not-before", help="ISO-8601 UTC")],
     expires_at: Annotated[str, typer.Option("--expires-at", help="ISO-8601 UTC")],
     out: Annotated[Path, typer.Option("--out")] = Path("config/governance.toml"),
@@ -703,9 +689,7 @@ def _render_node_toml(d: dict) -> str:
         f'cert_file     = "{p(d["tls"]["cert_file"])}"',
         f'key_file      = "{p(d["tls"]["key_file"])}"',
         f'ca_file       = "{p(d["tls"]["ca_file"])}"',
-        "trust_domains = ["
-        + ", ".join(f'"{x}"' for x in d["tls"]["trust_domains"])
-        + "]",
+        "trust_domains = [" + ", ".join(f'"{x}"' for x in d["tls"]["trust_domains"]) + "]",
         "",
         "[governance]",
         f'bundle_file             = "{p(d["governance"]["bundle_file"])}"',
@@ -749,9 +733,7 @@ def _render_node_toml(d: dict) -> str:
 @app.command("gen-node")
 def gen_node(
     name: Annotated[str, typer.Option("--name")],
-    role: Annotated[
-        str, typer.Option("--role", help="gateway | issuer | agent | tool")
-    ],
+    role: Annotated[str, typer.Option("--role", help="gateway | issuer | agent | tool")],
     spiffe_id: Annotated[str, typer.Option("--spiffe-id")],
     environment: Annotated[str, typer.Option("--environment")] = "development",
     listen: Annotated[str | None, typer.Option("--listen", help="HOST:PORT")] = None,
@@ -759,12 +741,8 @@ def gen_node(
         list[str],
         typer.Option("--peer", help="NAME=HOST:PORT@SPIFFE_ID (repeatable)"),
     ] = None,
-    authority: Annotated[Path, typer.Option("--authority")] = Path(
-        "keys/authority.pub"
-    ),
-    bundle: Annotated[Path, typer.Option("--bundle")] = Path(
-        "config/governance.bundle"
-    ),
+    authority: Annotated[Path, typer.Option("--authority")] = Path("keys/authority.pub"),
+    bundle: Annotated[Path, typer.Option("--bundle")] = Path("config/governance.bundle"),
     cert: Annotated[Path | None, typer.Option("--cert")] = None,
     key: Annotated[Path | None, typer.Option("--key")] = None,
     ca: Annotated[Path, typer.Option("--ca")] = Path("certs/ca.crt"),
@@ -894,9 +872,7 @@ def _summarize(doc: dict) -> dict:
                 for r in doc["trust"]["roots"]
             ],
             "enrollment": (
-                thumbprint(doc["trust"]["enrollment"])
-                if "enrollment" in doc["trust"]
-                else None
+                thumbprint(doc["trust"]["enrollment"]) if "enrollment" in doc["trust"] else None
             ),
         },
         "policy": {
@@ -941,9 +917,7 @@ def _collect_warnings(doc: dict) -> list[str]:
         out.append(f"not_before is in the future ({_show_time(nb)})")
 
     if not doc.get("issuance") and doc.get("policy", {}).get("edges"):
-        out.append(
-            "edges exist but no [[issuance]] rules — no one can be issued tokens"
-        )
+        out.append("edges exist but no [[issuance]] rules — no one can be issued tokens")
 
     if "enrollment" in doc.get("trust", {}) and not doc.get("enrollment"):
         out.append("enrollment key is pinned but no [enrollment] policy is set")
@@ -953,9 +927,7 @@ def _collect_warnings(doc: dict) -> list[str]:
 
 @app.command("show")
 def show(
-    as_json: Annotated[
-        bool, typer.Option("--json", help="Emit JSON instead of a table")
-    ] = False,
+    as_json: Annotated[bool, typer.Option("--json", help="Emit JSON instead of a table")] = False,
 ) -> None:
     """Summarize governance.toml. Read-only."""
     doc = _load_decoded(state.file)
@@ -1067,9 +1039,7 @@ def sign(
 # ═════════════════════════════════════════════════════════════════════════
 
 
-def _do_set_issuer(
-    action: str, spiffe: str, key: Path | None, *, dry_run: bool
-) -> None:
+def _do_set_issuer(action: str, spiffe: str, key: Path | None, *, dry_run: bool) -> None:
     doc = _load_decoded(state.file)
     roots = doc["trust"]["roots"]
 
@@ -1106,9 +1076,7 @@ def _do_set_issuer(
         roots[:] = [r for r in roots if r["issuer"] != spiffe]
         if len(roots) == before:
             raise _die(f"issuer {spiffe} not found")
-        touched = [
-            e for e in doc["policy"]["edges"] if spiffe in (e["parent"], e["child"])
-        ]
+        touched = [e for e in doc["policy"]["edges"] if spiffe in (e["parent"], e["child"])]
         if touched:
             _warn(f"{len(touched)} edge(s) reference {spiffe} and will become dead")
     else:
@@ -1198,9 +1166,7 @@ def set_enrollment_policy(
         "may_enroll": may_enroll,
         "ttl": ttl,
         "model": model,
-        "ceiling": _scope(
-            ceiling_tools, ceiling_budget, ceiling_audience, ceiling_domains
-        ),
+        "ceiling": _scope(ceiling_tools, ceiling_budget, ceiling_audience, ceiling_domains),
     }
     _commit(state.file, doc, dry_run=dry_run)
     _ok("enrollment policy set")
@@ -1254,9 +1220,7 @@ def add_edge(
     if parent == child:
         raise _die("edge parent and child must differ")
     doc = _load_decoded(state.file)
-    if any(
-        e["parent"] == parent and e["child"] == child for e in doc["policy"]["edges"]
-    ):
+    if any(e["parent"] == parent and e["child"] == child for e in doc["policy"]["edges"]):
         raise _die("edge already exists")
     doc["policy"]["edges"].append(
         {
@@ -1264,9 +1228,7 @@ def add_edge(
             "child": child,
             "max_ttl": max_ttl,
             "max_children": max_children,
-            "ceiling": _scope(
-                ceiling_tools, ceiling_budget, ceiling_audience, ceiling_domains
-            ),
+            "ceiling": _scope(ceiling_tools, ceiling_budget, ceiling_audience, ceiling_domains),
         }
     )
     _commit(state.file, doc, dry_run=dry_run)
@@ -1287,9 +1249,7 @@ def remove_edge(
     doc = _load_decoded(state.file)
     before = len(doc["policy"]["edges"])
     doc["policy"]["edges"] = [
-        e
-        for e in doc["policy"]["edges"]
-        if not (e["parent"] == parent and e["child"] == child)
+        e for e in doc["policy"]["edges"] if not (e["parent"] == parent and e["child"] == child)
     ]
     if len(doc["policy"]["edges"]) == before:
         raise _die("edge not found")

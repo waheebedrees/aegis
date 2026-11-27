@@ -12,10 +12,10 @@ from libs.proto import (
     open_channel,
 )
 from libs.proto.channel import EOF
-from libs.proto.envelope import MsgType
+from libs.proto import MsgType
 from libs.proto.errors import ProtocolError, RemoteError, Status
-from libs.proto.fragment import DEFAULT_MAX_FRAGMENTS
-from libs.proto.hello import ChannelHello, Mode
+from libs.proto import DEFAULT_MAX_FRAGMENTS
+from libs.proto import ChannelHello, Mode
 
 
 class FakeByteStream:
@@ -52,9 +52,7 @@ class FakeByteStream:
     def open_payload(self, value: bytes) -> None:
         self._open_payload = value
 
-    async def send(
-        self, data: bytes, *, fin: bool = False, timeout: float | None = None
-    ) -> None:
+    async def send(self, data: bytes, *, fin: bool = False, timeout: float | None = None) -> None:
         if self._cancelled:
             raise ConnectionResetError("cancelled")
         if self._sent_fin:
@@ -95,11 +93,9 @@ def make_pair(
     hello = ChannelHello(mode=mode, method=method)
     s_acc.open_payload = hello.encode()
 
-    codec = RawCodec()
     ini = Channel(
         s_ini,
         hello,
-        codec,
         role="initiator",
         config=config,
         deadline_at=deadline_at_ini,
@@ -107,7 +103,6 @@ def make_pair(
     acc = Channel(
         s_acc,
         hello,
-        codec,
         role="acceptor",
         config=config,
         deadline_at=deadline_at_acc,
@@ -120,12 +115,12 @@ class TestConstructor:
         s = FakeByteStream()
         hello = ChannelHello(mode=Mode.UNARY, method="M")
         with pytest.raises(ValueError, match="role"):
-            Channel(s, hello, RawCodec(), role="sideways")
+            Channel(s, hello, role="sideways")
 
     def test_rejects_non_hello(self):
         s = FakeByteStream()
         with pytest.raises(TypeError):
-            Channel(s, object(), RawCodec(), role="initiator")  # type: ignore
+            Channel(s, object(), role="initiator")  # type: ignore
 
     @pytest.mark.parametrize(
         "bad_cfg",
@@ -164,7 +159,7 @@ class TestConstructor:
     def test_all_mode_role_combinations_construct(self, mode, role):
         s = FakeByteStream()
         hello = ChannelHello(mode=mode, method="" if mode is Mode.DATAGRAM else "M")
-        Channel(s, hello, RawCodec(), role=role)  # must not raise
+        Channel(s, hello, role=role)  # must not raise
 
 
 # ──────────────────────────────────────────────────────────────────────────
@@ -219,7 +214,7 @@ class TestModeLimits:
         await ini.send(b"a")
         await ini.send(b"b")
         await ini.send(b"c")
-        assert ini._send_count == 3
+        assert ini._send_side.count == 3
 
     @pytest.mark.asyncio
     async def test_bidi_both_sides_unbounded(self):
@@ -227,8 +222,8 @@ class TestModeLimits:
         for i in range(10):
             await ini.send(f"i{i}".encode())
             await acc.send(f"a{i}".encode())
-        assert ini._send_count == 10
-        assert acc._send_count == 10
+        assert ini._send_side.count == 10
+        assert acc._send_side.count == 10
 
 
 class TestSendRecvBasics:
@@ -269,7 +264,7 @@ class TestSendRecvBasics:
         await ini.recv()
         with pytest.raises(ProtocolError) as exc:
             await ini.send(b"z")
-        assert exc.value.status is Status.CANCELLED
+        assert exc.value.status is Status.FAILED_PRECONDITION
 
     @pytest.mark.asyncio
     async def test_codec_roundtrip(self):
@@ -326,8 +321,8 @@ class TestEndSemantics:
     async def test_send_with_end_true_fuses_operations(self):
         ini, acc, _, _ = make_pair(Mode.UNARY)
         await ini.send(b"only", end=True)
-        assert ini._send_count == 1
-        assert ini._local_ended
+        assert ini._send_side.count == 1
+        assert ini._send_side.ended
         assert await acc.recv() == b"only"
         assert await acc.recv() is EOF
 
@@ -370,7 +365,8 @@ class TestEndSemantics:
         assert exc.value.status is Status.INTERNAL
         assert await acc.recv() is EOF
 
-        # ──────────────────────────────────────────────────────────────────────────
+
+# ──────────────────────────────────────────────────────────────────────────
 
 
 # Deadline
@@ -493,7 +489,7 @@ class TestOpenAccept:
         s_ini.attach(s_acc)
         hello = ChannelHello(mode=Mode.UNARY, method="M")
         s_acc.open_payload = hello.encode()
-        acc = await accept_channel(s_acc, RawCodec())
+        acc = await accept_channel(s_acc)
         assert acc.role == "acceptor"
         assert acc.mode is Mode.UNARY
 
@@ -502,7 +498,7 @@ class TestOpenAccept:
         s_acc = FakeByteStream()
         s_acc.open_payload = b"\xff\xff\xffgarbage"
         with pytest.raises(ProtocolError):
-            await accept_channel(s_acc, RawCodec())
+            await accept_channel(s_acc)
         assert s_acc.cancel_reason == "bad_hello"
 
     @pytest.mark.asyncio
@@ -511,7 +507,7 @@ class TestOpenAccept:
         s_ini.attach(s_acc)
         hello = ChannelHello(mode=Mode.BIDI, method="M")
         s_acc.open_payload = hello.encode()
-        ini = await open_channel(s_ini, hello, RawCodec())
+        ini = await open_channel(s_ini, hello)
         assert ini.role == "initiator"
         assert ini.mode is Mode.BIDI
 
@@ -531,7 +527,7 @@ class TestWireErrorPaths:
         ini, _acc, _s_ini, s_acc = make_pair(Mode.BIDI)
         # Build a proper END then stray DATA — send the END, then data
 
-        from libs.proto.envelope import (
+        from libs.proto import (
             Envelope,
             encode_envelope,
             make_end_headers,
@@ -550,7 +546,7 @@ class TestWireErrorPaths:
 
     @pytest.mark.asyncio
     async def test_unary_ok_end_requires_exactly_one_message(self):
-        from libs.proto.envelope import (
+        from libs.proto import (
             Envelope,
             encode_envelope,
             make_end_headers,
@@ -643,7 +639,7 @@ class TestOversize:
         # rebuild with different per-side configs
         ini._config = cfg_ini
         acc._config = cfg_acc
-        from libs.proto.fragment import Reassembler
+        from libs.proto import Reassembler
 
         acc._reassembler = Reassembler(500, DEFAULT_MAX_FRAGMENTS)
 
@@ -656,7 +652,7 @@ class TestOversize:
 class TestWireShape:
     @pytest.mark.asyncio
     async def test_send_produces_data_envelope_then_end(self):
-        from libs.proto.envelope import decode_envelope
+        from libs.proto import decode_envelope
 
         ini, _acc, s_ini, _ = make_pair(Mode.UNARY)
         await ini.send(b"x", end=True)

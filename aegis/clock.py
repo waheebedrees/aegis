@@ -293,9 +293,7 @@ class MonotonicGuard(Clock):
         now = self._inner.mono_ms()
         with self._lock:
             if now < self._last_mono:
-                raise ClockMonotonicity(
-                    f"mono went backward: {self._last_mono} -> {now}"
-                )
+                raise ClockMonotonicity(f"mono went backward: {self._last_mono} -> {now}")
             self._last_mono = now
         return now
 
@@ -596,9 +594,7 @@ class BeaconClock(Clock):
         with self._lock:
             prev = self._anchor
             if prev is not None and beacon.t_ms < prev.t_ms:
-                raise ClockBeaconInvalid(
-                    f"beacon rollback: {beacon.t_ms} < {prev.t_ms}"
-                )
+                raise ClockBeaconInvalid(f"beacon rollback: {beacon.t_ms} < {prev.t_ms}")
             self._anchor = beacon
             self._anchor_mono_ms = anchor_mono
 
@@ -708,9 +704,7 @@ def require_fresh(
         future_skew_ms=future_skew_ms,
     ):
         age = int(now_ms) - int(observed_ms)
-        raise ClockSkew(
-            f"{what}: age {age}ms outside window [-{future_skew_ms}, {window_ms}]ms"
-        )
+        raise ClockSkew(f"{what}: age {age}ms outside window [-{future_skew_ms}, {window_ms}]ms")
 
 
 def expires_at(wall_ms: int, ttl_ms: int) -> int:

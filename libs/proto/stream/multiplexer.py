@@ -8,11 +8,18 @@ import time
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
-
+from typing import Optional
 from libs.proto.crypto.signer import StreamSigner
-from libs.proto.deadline import Deadline, effective_deadline
-from libs.proto.errors import ProtocolViolation, Scope, Status, StreamError, safe_text
+from libs.proto.errors import (
+    ProtocolViolation,
+    Scope,
+    Status,
+    StreamError,
+    TransportError,
+    safe_text,
+)
 from libs.proto.stream.stream import SessionHost, Stream
+from libs.proto.stream.config import ChannelInfo, MAX_STALE_BYTES, RETIRED_RING_FACTOR
 from libs.transport.frame import (
     MAX_STREAM_ID,
     Frame,
@@ -26,38 +33,16 @@ from libs.transport.frame import (
 
 log = logging.getLogger(__name__)
 
-__all__ = [
-    "MAX_STALE_BYTES",
-    "RETIRED_RING_FACTOR",
-    "Denied",
-    "StreamAuthorizer",
-    "StreamMultiplexer",
-]
-
-MAX_STALE_BYTES = 8 * 1024 * 1024
-RETIRED_RING_FACTOR = 8
-
-StreamAuthorizer = Callable[[int, str, bytes, bytes, bytes], tuple[Status, str] | None]
-
-Denied = tuple[int, Status, str]
+__all__ = ["StreamMultiplexer"]
 
 
-@dataclass(frozen=True, slots=True)
-class ChannelInfo:
-    """Verified identity & binding properties exposed to streams and agent layers."""
-
-    peer_id: str
-    alpn: str
-    tls_version: str
-    channel_binding: bytes
-    is_client: bool
-    connection_id: str
+def _resovle_deadline(timeout: Optional[float]) -> Optional[float]:
+    return None if timeout is None else asyncio.get_event_loop().time() + timeout
 
 
 class StreamMultiplexer:
     __slots__ = (
         "_accept_ev",
-        "_authorizer",
         "_bidi",
         "_channel",
         "_host",
@@ -84,7 +69,6 @@ class StreamMultiplexer:
         max_streams: int,
         local_window: int,
         channel: ChannelInfo,
-        authorizer: StreamAuthorizer | None = None,
     ) -> None:
 
         self._host = host
@@ -94,7 +78,6 @@ class StreamMultiplexer:
         self._max_streams = max_streams
         self._local_window = local_window
         self._channel = channel
-        self._authorizer = authorizer
         self._streams: dict[int, Stream] = {}
         self._pending: dict[int, Stream] = {}
         self._accept_ev = asyncio.Event()
@@ -123,6 +106,10 @@ class StreamMultiplexer:
     @property
     def peer_id(self) -> str:
         return self._channel.peer_id
+
+    @property
+    def channel(self) -> ChannelInfo:
+        return self._channel
 
     @property
     def channel_binding(self) -> bytes:
@@ -177,7 +164,8 @@ class StreamMultiplexer:
         self._next_sid = sid + 2
         st = Stream(
             self._host,
-            sid,
+            channel=self.channel,
+            stream_id=sid,
             kind=kind,
             peer_window=peer_window,
             window=self._local_window,
@@ -193,7 +181,6 @@ class StreamMultiplexer:
     async def accept(
         self,
         *,
-        deadline: Deadline | None = None,
         timeout: float | None = None,
     ) -> Stream:
         if not self.can_accept:
@@ -202,66 +189,56 @@ class StreamMultiplexer:
                 "accept not negotiated",
                 scope=Scope.CALLER,
             )
-        d = effective_deadline(
-            deadline, timeout, default=self._host.op_timeout, op="accept"
-        )
+        deadline = _resovle_deadline(timeout)
         while True:
             while self._pending:
                 sid, st = next(iter(self._pending.items()))
                 del self._pending[sid]
                 if not st.is_reset and self._streams.get(sid) is st:
                     return st
-            if self._host.is_stopping:
-                err = self._host.close_error
-                raise StreamError(
-                    err.code if err else "CONN_CLOSED",
-                    str(err or ""),
-                )
             self._accept_ev.clear()
             if self._pending or self._host.is_stopping:
                 continue
-            await d.run(self._accept_ev.wait(), "accept")
+            if deadline is None:
+                await self._accept_ev.wait()
+            else:
+                rem = deadline - asyncio.get_running_loop().time()
+                if rem <= 0:
+                    raise StreamError("ACCEPT_TIMEOUT")
+                try:
+                    async with asyncio.timeout(rem):
+                        await self._accept_ev.wait()
+                except asyncio.TimeoutError:
+                    raise StreamError("ACCEPT_TIMEOUT") from None
 
-    def on_open(self, frame: Frame, *, peer_window: int) -> Denied | None:
+    def on_open(self, frame: Frame, *, peer_window: int) -> None:
         if not self.can_accept:
             raise ProtocolViolation("UNEXPECTED_OPEN")
+
+        # Violations a compliant peer can never produce: fatal.
         sid = frame.stream_id
         if sid % 2 != (0 if self._is_client else 1):
             raise ProtocolViolation("BAD_STREAM_ID", f"{sid} wrong parity")
         if sid <= self._last_peer_sid:
             raise ProtocolViolation("BAD_STREAM_ID", f"{sid} not increasing")
-        if len(self._streams) >= self._max_streams:
-            raise ProtocolViolation(
-                "STREAM_LIMIT",
-                str(len(self._streams)),
-                status=Status.RESOURCE_EXHAUSTED,
-            )
         try:
             kind, payload = parse_open_stream_body(frame.body)
         except FrameError as exc:
-            raise ProtocolViolation(
-                "BAD_OPEN", exc.code, status=Status.INVALID_ARGUMENT
-            ) from None
+            raise ProtocolViolation("BAD_OPEN", exc.code, status=Status.INVALID_ARGUMENT) from None
         self._last_peer_sid = sid
 
-        if self._authorizer is not None:
-            try:
-                verdict = self._authorizer(sid, kind, payload, frame.token, frame.pop)
-            except Exception as exc:  # fail-closed: deny
-                log.warning(
-                    "stream authorizer raised %s; denying sid=%d",
-                    type(exc).__name__,
-                    sid,
-                )
-                verdict = (Status.PERMISSION_DENIED, "authorizer_error")
-            if verdict is not None:
-                status, reason = verdict
-                self._mark_retired(sid)
-                return sid, Status(status), safe_text(reason, 96)
+        # Benign race: the peer retires a stream once it has seen both FINs;
+        # we retire only after our application drains the receive buffer.
+        # The peer can therefore legitimately be ahead of us. Refuse only
+        # this stream. Session bounds the refusal backlog (see OPEN_FLOOD).
+        if len(self._streams) >= self._max_streams:
+            self._mark_retired(sid)
+            raise TransportError("STREAM_LIMIT", str(len(self._streams)))
 
         st = Stream(
             self._host,
-            sid,
+            channel=self.channel,
+            stream_id=sid,
             kind=kind,
             peer_window=peer_window,
             window=self._local_window,
@@ -274,7 +251,6 @@ class StreamMultiplexer:
         self._streams[sid] = st
         self._pending[sid] = st
         self._accept_ev.set()
-        return None
 
     def on_stream_data(self, frame: Frame) -> None:
         st = self._lookup(frame, "STREAM_DATA")
@@ -283,9 +259,7 @@ class StreamMultiplexer:
         try:
             chunk = parse_stream_data(frame)
         except FrameError as exc:
-            raise ProtocolViolation(
-                "BAD_CHUNK", exc.code, status=Status.INVALID_ARGUMENT
-            ) from None
+            raise ProtocolViolation("BAD_CHUNK", exc.code, status=Status.INVALID_ARGUMENT) from None
         st.deliver(chunk)
 
     def on_window_update(self, frame: Frame) -> None:
@@ -316,9 +290,7 @@ class StreamMultiplexer:
         if frame.stream_id in self._retired_set:
             self._stale_bytes += frame.payload_len
             if self._stale_bytes > MAX_STALE_BYTES:
-                raise ProtocolViolation(
-                    "STALE_FLOOD", what, status=Status.RESOURCE_EXHAUSTED
-                )
+                raise ProtocolViolation("STALE_FLOOD", what, status=Status.RESOURCE_EXHAUSTED)
             return None
         raise ProtocolViolation(
             "UNKNOWN_STREAM",

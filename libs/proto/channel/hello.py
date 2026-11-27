@@ -1,12 +1,14 @@
+"""ChannelHello — bounded TLV payload carried in L4 OPEN (spec §2.2)."""
+
 from __future__ import annotations
 
 import struct
 from dataclasses import dataclass
 from enum import IntEnum
 
+from libs.proto.channel.headers import HeaderRegistry, HeaderSpec, HeaderScope
+from libs.proto.channel.tlv import TLVEntry
 from libs.proto.errors import ProtocolError, Status, malformed
-from libs.proto.headers import HeaderRegistry, HeaderSpec
-from libs.proto.tlv import TLVEntry
 
 __all__ = [
     "HELLO_REGISTRY",
@@ -17,7 +19,6 @@ __all__ = [
 ]
 
 _U32 = struct.Struct(">I")
-
 
 MAX_HELLO_BYTES = 3584
 
@@ -46,9 +47,9 @@ class HelloTag(IntEnum):
 
 HELLO_REGISTRY = HeaderRegistry(
     (
-        HeaderSpec(HelloTag.MODE, 1, 1, True),
-        HeaderSpec(HelloTag.CONTENT_TYPE, 1, 64, True),
-        HeaderSpec(HelloTag.METHOD, 1, 128, True),
+        HeaderSpec(HelloTag.MODE, 1, 1, must_be_critical=True),
+        HeaderSpec(HelloTag.CONTENT_TYPE, 1, 64, must_be_critical=True),
+        HeaderSpec(HelloTag.METHOD, 1, 128, must_be_critical=True),
         HeaderSpec(HelloTag.DEADLINE_MS, 4, 4),
         HeaderSpec(HelloTag.CORRELATION_ID, 16, 16),
         HeaderSpec(HelloTag.TRACE_PARENT, 1, 64),
@@ -56,7 +57,7 @@ HELLO_REGISTRY = HeaderRegistry(
         HeaderSpec(HelloTag.ACCEPT_TYPES, 1, 256),
         HeaderSpec(HelloTag.SCHEMA_ID, 1, 128),
         HeaderSpec(HelloTag.PRIORITY, 1, 1),
-        HeaderSpec(HelloTag.INITIAL_CREDIT, 1, 1),
+        HeaderSpec(HelloTag.INITIAL_CREDIT, 4, 4),
     )
 )
 
@@ -71,6 +72,13 @@ def _ascii(text: object, name: str, lo: int, hi: int) -> bytes:
     if not lo <= len(raw) <= hi or any(b < 0x21 or b > 0x7E for b in raw):
         raise malformed(f"{name} invalid")
     return raw
+
+
+def _decode_ascii(raw: bytes, name: str) -> str:
+    try:
+        return raw.decode("ascii")
+    except UnicodeDecodeError:
+        raise malformed(f"{name} must be ascii") from None
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,22 +116,31 @@ class ChannelHello:
             raise malformed("idempotency_key")
         if not isinstance(self.accept_types, tuple):
             raise malformed("accept_types")
-        for accept in self.accept_types:
-            _ascii(accept, "accept_type", 1, 64)
+        if self.accept_types:
+            for accept in self.accept_types:
+                if "," in accept:
+                    raise malformed("accept_type cannot contain comma")
+                _ascii(accept, "accept_type", 1, 64)
+            _ascii(",".join(self.accept_types), "accept_types", 1, 256)
         if self.schema_id:
             _ascii(self.schema_id, "schema_id", 1, 128)
         if type(self.priority) is not int or not 0 <= self.priority <= 7:
             raise malformed("priority")
+        if not isinstance(self.extensions, tuple):
+            raise malformed("extensions must be tuple")
         for ext in self.extensions:
             if not isinstance(ext, TLVEntry) or ext.tag < 0x1000:
-                raise malformed("extension tag")
-        if (
-            type(self.initial_credit) is not int
-            or not 0 <= self.initial_credit <= 0x7FFFFFFF
-        ):
+                raise malformed("extension tag must be >= 0x1000")
+        if type(self.initial_credit) is not int or not 0 <= self.initial_credit <= 0x7FFFFFFF:
             raise ProtocolError(Status.MALFORMED, "initial_credit out of range")
         if self.initial_credit and self.mode is not Mode.BIDI:
             raise ProtocolError(Status.MALFORMED, "INITIAL_CREDIT only valid for BIDI")
+
+    def extension(self, tag: int) -> bytes | None:
+        for ext in self.extensions:
+            if ext.tag == tag:
+                return ext.value
+        return None
 
     def encode(self, registry: HeaderRegistry = HELLO_REGISTRY) -> bytes:
         fields: list[TLVEntry] = [
@@ -135,9 +152,7 @@ class ChannelHello:
             ),
         ]
         if self.method:
-            fields.append(
-                TLVEntry(HelloTag.METHOD, _ascii(self.method, "method", 1, 128), True)
-            )
+            fields.append(TLVEntry(HelloTag.METHOD, _ascii(self.method, "method", 1, 128), True))
         if self.deadline_ms:
             fields.append(TLVEntry(HelloTag.DEADLINE_MS, _U32.pack(self.deadline_ms)))
         if self.correlation_id:
@@ -152,11 +167,10 @@ class ChannelHello:
         if self.idempotency_key:
             fields.append(TLVEntry(HelloTag.IDEMPOTENCY_KEY, self.idempotency_key))
         if self.accept_types:
-            joined = ",".join(self.accept_types)
             fields.append(
                 TLVEntry(
                     HelloTag.ACCEPT_TYPES,
-                    _ascii(joined, "accept_types", 1, 256),
+                    _ascii(",".join(self.accept_types), "accept_types", 1, 256),
                 )
             )
         if self.schema_id:
@@ -168,14 +182,13 @@ class ChannelHello:
             )
         if self.priority:
             fields.append(TLVEntry(HelloTag.PRIORITY, bytes((self.priority,))))
-
         if self.initial_credit:
-            fields.append(
-                TLVEntry(HelloTag.INITIAL_CREDIT, bytes((self.initial_credit,)))
-            )
+            fields.append(TLVEntry(HelloTag.INITIAL_CREDIT, _U32.pack(self.initial_credit)))
 
         fields.extend(self.extensions)
-        return registry.encode(fields, max_bytes=MAX_HELLO_BYTES, max_fields=32)
+        return registry.encode(
+            fields, max_bytes=MAX_HELLO_BYTES, max_fields=32, scope=HeaderScope.HELLO
+        )
 
     @classmethod
     def decode(
@@ -185,7 +198,9 @@ class ChannelHello:
     ) -> ChannelHello:
         if type(raw) is not bytes or not raw:
             raise malformed("empty hello")
-        fields = registry.decode(raw, max_bytes=MAX_HELLO_BYTES, max_fields=32)
+        fields = registry.decode(
+            raw, max_bytes=MAX_HELLO_BYTES, max_fields=32, scope=HeaderScope.HELLO
+        )
         by_tag: dict[int, bytes] = {}
         ext: list[TLVEntry] = []
         for entry in fields:
@@ -193,16 +208,19 @@ class ChannelHello:
                 by_tag[int(entry.tag)] = entry.value
             else:
                 ext.append(entry)
+
         for required in (HelloTag.MODE, HelloTag.CONTENT_TYPE):
             if int(required) not in by_tag:
                 raise malformed(f"missing hello field {required.name}")
+
         try:
             mode = Mode(by_tag[int(HelloTag.MODE)][0])
         except (ValueError, IndexError):
             raise malformed("invalid mode") from None
-        content_type = by_tag[int(HelloTag.CONTENT_TYPE)].decode("ascii")
+
+        content_type = _decode_ascii(by_tag[int(HelloTag.CONTENT_TYPE)], "content_type")
         method = (
-            by_tag[int(HelloTag.METHOD)].decode("ascii")
+            _decode_ascii(by_tag[int(HelloTag.METHOD)], "method")
             if int(HelloTag.METHOD) in by_tag
             else ""
         )
@@ -213,24 +231,21 @@ class ChannelHello:
         )
         correlation_id = by_tag.get(int(HelloTag.CORRELATION_ID), b"")
         traceparent = (
-            by_tag[int(HelloTag.TRACE_PARENT)].decode("ascii")
+            _decode_ascii(by_tag[int(HelloTag.TRACE_PARENT)], "traceparent")
             if int(HelloTag.TRACE_PARENT) in by_tag
             else ""
         )
         idempotency_key = by_tag.get(int(HelloTag.IDEMPOTENCY_KEY), b"")
         accept_raw = by_tag.get(int(HelloTag.ACCEPT_TYPES), b"")
-        accept = tuple(accept_raw.decode("ascii").split(",")) if accept_raw else ()
+        accept = tuple(_decode_ascii(accept_raw, "accept_types").split(",")) if accept_raw else ()
         schema_id = (
-            by_tag[int(HelloTag.SCHEMA_ID)].decode("ascii")
+            _decode_ascii(by_tag[int(HelloTag.SCHEMA_ID)], "schema_id")
             if int(HelloTag.SCHEMA_ID) in by_tag
             else ""
         )
-        priority = (
-            by_tag[int(HelloTag.PRIORITY)][0] if int(HelloTag.PRIORITY) in by_tag else 0
-        )
-
+        priority = by_tag[int(HelloTag.PRIORITY)][0] if int(HelloTag.PRIORITY) in by_tag else 0
         initial_credit = (
-            by_tag[int(HelloTag.INITIAL_CREDIT)][0]
+            _U32.unpack(by_tag[int(HelloTag.INITIAL_CREDIT)])[0]
             if int(HelloTag.INITIAL_CREDIT) in by_tag
             else 0
         )
@@ -251,5 +266,4 @@ class ChannelHello:
         )
         if hello.encode(registry) != raw:
             raise malformed("non-canonical ChannelHello")
-
         return hello

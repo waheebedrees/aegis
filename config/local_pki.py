@@ -13,43 +13,18 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 
+from libs.proto.tls.identity.spiffe_authorizer import (
+    authorize_id,
+    authorize_member_of,
+    authorize_one_of,
+    Authorizer,
+)
+
 # ALPN is a *string*. set_alpn_protocols() requires Iterable[str] and
 # selected_alpn_protocol() returns str | None. Never make this bytes.
 ALPN = "aegis/v1"
 TRUST_DOMAIN = "aegis"
 SPIFFE_URI_PREFIX = "spiffe://"
-
-
-Authorizer = Callable[[str], bool]
-
-
-def authorize_id(spiffe_id: str) -> Authorizer:
-    """Accept exactly one SPIFFE ID. Use for client dialing one known server."""
-    if not spiffe_id.startswith("spiffe://"):
-        raise ValueError(f"not a spiffe id: {spiffe_id!r}")
-    return lambda peer: peer == spiffe_id
-
-
-def authorize_one_of(ids: Iterable[str]) -> Authorizer:
-    """Accept any of a fixed set. Use for server with N known nodes."""
-    allowed = frozenset(ids)
-    if not allowed:
-        raise ValueError(
-            "empty allowlist; use authorize_member_of or accept nothing explicitly"
-        )
-    for i in allowed:
-        if not i.startswith("spiffe://"):
-            raise ValueError(f"not a spiffe id: {i!r}")
-    return lambda peer: peer in allowed
-
-
-def authorize_member_of(trust_domain: str) -> Authorizer:
-    """Accept any workload in a trust domain. e.g. 'spiffe://aegis-test'."""
-    td = trust_domain.rstrip("/")
-    if not td.startswith("spiffe://"):
-        raise ValueError(f"not a trust domain: {trust_domain!r}")
-    prefix = td + "/"
-    return lambda peer: peer.startswith(prefix)
 
 
 def utcnow() -> datetime:
@@ -96,9 +71,7 @@ def _harden_windows(path: Path) -> None:
         user,
     )
     sd.SetSecurityDescriptorDacl(1, dacl, 0)
-    win32security.SetFileSecurity(
-        str(path), win32security.DACL_SECURITY_INFORMATION, sd
-    )
+    win32security.SetFileSecurity(str(path), win32security.DACL_SECURITY_INFORMATION, sd)
 
 
 def write_secret(path: Path, data: bytes, *, mode: int = 0o600) -> str:
@@ -157,11 +130,11 @@ class NodeSpec:
     host: str
     port: int
     spiffe_id: str
-    peers: dict[str, Endpoint]
     certs: CertFiles
+    peers: dict[str, Endpoint]
     trust_domain: str
-    server_ssl: ssl.SSLContext | None = None
-    client_ssl: ssl.SSLContext | None = None
+    server_ssl: ssl.SSLContext
+    client_ssl: ssl.SSLContext
     enrollment_max_skew: int = 30
 
     @property
@@ -188,7 +161,7 @@ class NodeSpec:
         return authorize_one_of({e.spiffe_id for e in self.peers.values()})
 
     def server_adapter(self):
-        from libs.transport.identity.spiffe_authorizer import make_adapter
+        from libs.proto.tls.identity.spiffe_authorizer import make_adapter
 
         return make_adapter(
             peer_id=self.spiffe_id,
@@ -198,7 +171,7 @@ class NodeSpec:
         )
 
     def client_adapter(self, target_id):
-        from libs.transport.identity.spiffe_authorizer import make_adapter
+        from libs.proto.tls.identity.spiffe_authorizer import make_adapter
 
         spiffe_id = self.get_node_spiffe_id(target_id)
         return make_adapter(
@@ -227,9 +200,7 @@ def server_ssl_context(*, certfile: str, keyfile: str, cafile: str) -> ssl.SSLCo
 
 def client_ssl_context(*, certfile: str, keyfile: str, cafile: str) -> ssl.SSLContext:
     ctx = _base_context(ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT))
-    ctx.check_hostname = (
-        False  # Identity is validated via SPIFFE URI SAN pinned in wrap()
-    )
+    ctx.check_hostname = False  # Identity is validated via SPIFFE URI SAN pinned in wrap()
     ctx.load_cert_chain(certfile=certfile, keyfile=keyfile)
     ctx.load_verify_locations(cafile=cafile)
     return ctx
@@ -395,9 +366,7 @@ class PKI:
             raise ValueError("spiffe_id not register")
         return spiffe_id.spiffe_id
 
-    def make_cert(
-        self, name, agent_not_after_seconds: float | None = None
-    ) -> CertFiles:
+    def make_cert(self, name, agent_not_after_seconds: float | None = None) -> CertFiles:
         spiffe_id = self.get_node_spiffe_id(name)
         return issue_leaf(
             tmp_path=self.tmp_path,

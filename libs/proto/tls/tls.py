@@ -23,11 +23,11 @@ import time
 from dataclasses import dataclass, field
 from datetime import UTC
 from typing import Protocol, runtime_checkable
-
 from cryptography import x509
+
 from libs.proto.crypto.kdf import SessionSecrets, derive_session_secrets
-from libs.proto.errors import TLSSetupError
-from libs.transport.identity import DEFAULT_TRUST_DOMAIN, SPIFFE_PREFIX
+from libs.proto.errors import TLSSetupError, safe_text
+from libs.proto.tls.identity import DEFAULT_TRUST_DOMAIN, SPIFFE_PREFIX
 
 __all__ = [
     "ALPN",
@@ -82,9 +82,7 @@ class TlsPolicy:
     clock_skew_s: float = 30.0
 
     def __post_init__(self) -> None:
-        if not self.allowed_versions or not (
-            self.allowed_versions <= SUPPORTED_TLS_VERSIONS
-        ):
+        if not self.allowed_versions or not (self.allowed_versions <= SUPPORTED_TLS_VERSIONS):
             raise ValueError(
                 f"only {sorted(SUPPORTED_TLS_VERSIONS)} are supported; "
                 f"got {sorted(self.allowed_versions)!r}"
@@ -98,10 +96,7 @@ class TlsPolicy:
             raise ValueError("exporter_label must be non-empty bytes")
         if not isinstance(self.exporter_context, bytes):
             raise ValueError("exporter_context must be bytes")
-        if (
-            type(self.clock_skew_s) not in (int, float)
-            or not 0 <= self.clock_skew_s <= 300
-        ):
+        if type(self.clock_skew_s) not in (int, float) or not 0 <= self.clock_skew_s <= 300:
             raise ValueError("clock_skew_s must be a number in 0..300")
 
 
@@ -133,10 +128,7 @@ def split_exporter(raw_exporter: bytes, *, alpn: str = ALPN) -> SessionSecrets:
     independent so chunks cannot be reflected.
     this method Deprecated so we keep if as references
     """
-    if (
-        not isinstance(raw_exporter, (bytes, bytearray))
-        or len(raw_exporter) != EXPORTER_LENGTH
-    ):
+    if not isinstance(raw_exporter, (bytes, bytearray)) or len(raw_exporter) != EXPORTER_LENGTH:
         raise TLSSetupError("raw exporter must be exactly 32 bytes")
     if not isinstance(alpn, str) or not alpn.isascii() or not alpn:
         raise TLSSetupError("alpn must be a non-empty ASCII string")
@@ -144,12 +136,8 @@ def split_exporter(raw_exporter: bytes, *, alpn: str = ALPN) -> SessionSecrets:
     prk = hmac.new(salt, bytes(raw_exporter), hashlib.sha256).digest()
     return SessionSecrets(
         channel_binding=hmac.new(prk, b"aegis-cb-v4\x01", hashlib.sha256).digest(),
-        stream_ikm_c2s=hmac.new(
-            prk, b"aegis-stream-c2s-v4\x02", hashlib.sha256
-        ).digest(),
-        stream_ikm_s2c=hmac.new(
-            prk, b"aegis-stream-s2c-v4\x03", hashlib.sha256
-        ).digest(),
+        stream_ikm_c2s=hmac.new(prk, b"aegis-stream-c2s-v4\x02", hashlib.sha256).digest(),
+        stream_ikm_s2c=hmac.new(prk, b"aegis-stream-s2c-v4\x03", hashlib.sha256).digest(),
     )
 
 
@@ -305,9 +293,7 @@ class TlsConnection:
             raise TLSSetupError("NO_CIPHER", "no cipher negotiated")
         cipher_upper = str(cipher_info[0]).upper()
         if any(tok in cipher_upper for tok in _FORBIDDEN_CIPHER_TOKENS):
-            raise TLSSetupError(
-                "FORBIDDEN_CIPHER", f"forbidden cipher: {cipher_info[0]}"
-            )
+            raise TLSSetupError("FORBIDDEN_CIPHER", f"forbidden cipher: {cipher_info[0]}")
 
         # 3. TLS version.
         version = sslsock.version()
@@ -331,22 +317,16 @@ class TlsConnection:
         if not isinstance(ctx, ssl.SSLContext):
             raise TLSSetupError("TLS_CONTEXT", "TLS context is not inspectable")
         if ctx.verify_mode != ssl.CERT_REQUIRED:
-            raise TLSSetupError(
-                "VERIFY_MODE", "SSLContext.verify_mode must be CERT_REQUIRED"
-            )
+            raise TLSSetupError("VERIFY_MODE", "SSLContext.verify_mode must be CERT_REQUIRED")
         if ctx.check_hostname:
             # SPIFFE identity is URI-SAN based; DNS hostname checking must be
             # off, and leaving it on silently changes which SANs matter.
-            raise TLSSetupError(
-                "CHECK_HOSTNAME", "check_hostname must be False for SPIFFE mTLS"
-            )
+            raise TLSSetupError("CHECK_HOSTNAME", "check_hostname must be False for SPIFFE mTLS")
 
         # 6. Verified peer certificate. The dict form is empty unless OpenSSL
         #    actually completed chain verification; the DER form is not.
         if not sslsock.getpeercert():
-            raise TLSSetupError(
-                "PEER_NOT_VERIFIED", "peer certificate not verified by TLS stack"
-            )
+            raise TLSSetupError("PEER_NOT_VERIFIED", "peer certificate not verified by TLS stack")
         der = sslsock.getpeercert(binary_form=True)
         if not der:
             raise TLSSetupError("PEER_NO_CERT", "no peer certificate presented")

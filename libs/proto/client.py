@@ -7,7 +7,7 @@ logical call onto one channel and nothing more.
 from dataclasses import dataclass, field
 
 from libs.proto.channel import ChannelConfig
-from libs.proto.codec import JSON
+from libs.proto.codecs.codecs import JSON
 
 __all__ = ["ClientConfig"]
 
@@ -24,8 +24,5 @@ class ClientConfig:
     def __post_init__(self) -> None:
         if not isinstance(self.channel, ChannelConfig):
             raise TypeError("channel must be a ChannelConfig")
-        if (
-            type(self.deadline_ms) is not int
-            or not 0 <= self.deadline_ms <= MAX_DEADLINE_MS
-        ):
+        if type(self.deadline_ms) is not int or not 0 <= self.deadline_ms <= MAX_DEADLINE_MS:
             raise ValueError("deadline_ms out of range")

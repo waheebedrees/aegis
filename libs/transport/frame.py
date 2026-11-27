@@ -187,9 +187,9 @@ def _safe_ascii(text: str, limit: int) -> bytes:
     """Lossy-map to printable ASCII minus quote/backslash, then truncate."""
     if not isinstance(text, str):
         raise FrameError("BAD_TEXT", type(text).__name__)
-    return "".join(
-        c if 0x20 <= ord(c) < 0x7F and c not in ('"', "\\") else "_" for c in text
-    )[:limit].encode("ascii")
+    return "".join(c if 0x20 <= ord(c) < 0x7F and c not in ('"', "\\") else "_" for c in text)[
+        :limit
+    ].encode("ascii")
 
 
 def _is_printable_ascii(raw: bytes) -> bool:
@@ -304,10 +304,7 @@ class FrameSpec:
             raise ValueError(f"{self.name}: allowed_flags has undefined bits")
         if not isinstance(self.stream_id_rule, StreamIdRule):
             raise ValueError(f"{self.name}: stream_id_rule must be StreamIdRule")
-        if (
-            FIXED_OVERHEAD + self.max_token + self.max_pop + self.max_body
-            > MAX_FRAME_BYTES
-        ):
+        if FIXED_OVERHEAD + self.max_token + self.max_pop + self.max_body > MAX_FRAME_BYTES:
             raise ValueError(f"{self.name}: exceeds MAX_FRAME_BYTES")
 
     def validate_header(
@@ -511,16 +508,14 @@ def make_error(code: str, detail: str = "") -> Frame:
     if not isinstance(code, str):
         raise FrameError("BAD_CODE", type(code).__name__)
     safe_code = (
-        "".join(c for c in code if c.isascii() and (c.isalnum() or c == "_"))[
-            :_MAX_ERR_CODE
-        ]
+        "".join(c for c in code if c.isascii() and (c.isalnum() or c == "_"))[:_MAX_ERR_CODE]
         or "INTERNAL"
     )
     code_b = safe_code.encode("ascii")
 
-    detail_safe = "".join(
-        c if 0x20 <= ord(c) <= 0x7E else "_" for c in str(detail)[:256]
-    ).encode("ascii")
+    detail_safe = "".join(c if 0x20 <= ord(c) <= 0x7E else "_" for c in str(detail)[:256]).encode(
+        "ascii"
+    )
 
     # ERROR FrameSpec: max_body=256, so code_b + detail + 2 must fit
     room = 256 - 2 - len(code_b)
@@ -642,9 +637,7 @@ def make_stream_data(
     )
 
 
-def parse_stream_data(
-    frame: Frame, *, registry: FrameRegistry = DEFAULT_REGISTRY
-) -> StreamChunk:
+def parse_stream_data(frame: Frame, *, registry: FrameRegistry = DEFAULT_REGISTRY) -> StreamChunk:
     if frame.type != FrameType.STREAM_DATA:
         raise FrameError("BAD_TYPE", FrameType.name(frame.type))
     registry.require(FrameType.STREAM_DATA).validate(frame)
@@ -655,9 +648,7 @@ def parse_stream_data(
     fin = bool(frame.flags & Flags.FIN)
     if not data and not fin:
         raise FrameError("EMPTY_CHUNK")
-    return StreamChunk(
-        stream_id=frame.stream_id, seq=seq, data=data, mac=frame.pop, fin=fin
-    )
+    return StreamChunk(stream_id=frame.stream_id, seq=seq, data=data, mac=frame.pop, fin=fin)
 
 
 def make_window_update(*, stream_id: int, credits: int) -> Frame:
@@ -715,9 +706,7 @@ def fits(token: bytes, pop: bytes, body_len: int, max_frame: int) -> bool:
 # ───────────────────────── codec ─────────────────────────
 
 
-def _decode_tail(
-    prologue: bytes, tail: bytes, payload_len: int, spec: FrameSpec
-) -> Frame:
+def _decode_tail(prologue: bytes, tail: bytes, payload_len: int, spec: FrameSpec) -> Frame:
     type_id, flags, stream_id, token_len = _PROLOGUE.unpack(prologue)
     if len(tail) != payload_len - PROLOGUE_LEN:
         raise FrameError("LENGTH_MISMATCH")
@@ -772,11 +761,7 @@ def decode_frame(data: object, *, registry: FrameRegistry = DEFAULT_REGISTRY) ->
             raise
         except Exception as exc:
             raise FrameError("BAD_INPUT", type(exc).__name__) from None
-        if (
-            not HEADER_LEN + FIXED_OVERHEAD
-            <= view.nbytes
-            <= HEADER_LEN + MAX_FRAME_BYTES
-        ):
+        if not HEADER_LEN + FIXED_OVERHEAD <= view.nbytes <= HEADER_LEN + MAX_FRAME_BYTES:
             raise FrameError("BAD_INPUT_LEN", str(view.nbytes))
         raw = view.tobytes()
     else:
@@ -911,9 +896,7 @@ class FrameReader:
 
     __slots__ = ("_closed", "_lock", "_reader", "_registry")
 
-    def __init__(
-        self, reader: ByteReader, *, registry: FrameRegistry = DEFAULT_REGISTRY
-    ) -> None:
+    def __init__(self, reader: ByteReader, *, registry: FrameRegistry = DEFAULT_REGISTRY) -> None:
         self._reader = reader
         self._registry = registry
         self._lock = asyncio.Lock()
@@ -1086,9 +1069,7 @@ class FrameWriter:
         return self._lock.locked()
 
     def _limit(self, timeout=None):
-        return (
-            self._write_timeout if timeout is None else _to_timeout(timeout, "timeout")
-        )
+        return self._write_timeout if timeout is None else _to_timeout(timeout, "timeout")
 
     async def _shutdown(self) -> CloseOutcome:
         try:
@@ -1138,9 +1119,7 @@ class FrameWriter:
         """Idempotent. A cancelled caller does not cancel the shared shutdown."""
         return await asyncio.shield(self._begin_close(reason))
 
-    async def write_frame(
-        self, frame: Frame, *, timeout: float | None = None
-    ) -> WriteOutcome:
+    async def write_frame(self, frame: Frame, *, timeout: float | None = None) -> WriteOutcome:
         """timeout=None uses the configured write_timeout."""
         limit = self._limit(timeout)
         async with self._lock:

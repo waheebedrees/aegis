@@ -1,6 +1,6 @@
 """SPIFFE identity verification and authorization for mTLS peers."""
 
-from libs.transport.identity.spiffe_authorizer import (
+from libs.proto.tls.identity.spiffe_authorizer import (
     DEFAULT_TRUST_DOMAIN,
     DENY_ALL,
     SPIFFE_PREFIX,
