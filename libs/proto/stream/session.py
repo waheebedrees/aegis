@@ -582,8 +582,11 @@ class Session:
         cancellation during that write is connection-fatal because delivery
         is uncertain.
         """
-        timeout = timeout or self._config.op_timeout
-        scope = asyncio.timeout(timeout)
+        effective_timeout = self._config.op_timeout if timeout is None else timeout
+        if effective_timeout <= 0:
+            raise StreamError("OPEN_TIMEOUT", "deadline")
+
+        scope = asyncio.timeout(effective_timeout)
         try:
             async with scope:
                 async with self._open_lock:
@@ -601,6 +604,12 @@ class Session:
                         written = await self._host.write_frame(frame)
                     except asyncio.CancelledError:
                         # OPEN delivery is uncertain after entering write_frame().
+                        self._reset_stream(
+                            st,
+                            Status.ABORTED,
+                            "open_write_cancelled",
+                            notify=False,
+                        )
                         self._request_stop(
                             TransportError(
                                 "CANCELLED_DURING_OPEN_WRITE",
@@ -610,15 +619,20 @@ class Session:
                         )
                         raise
                     except Exception as exc:
-                        self._request_stop(
-                            TransportError(
-                                "OPEN_WRITE_CRASH",
-                                type(exc).__name__,
-                                status=Status.INTERNAL,
-                                notify=False,
-                            )
+                        err = TransportError(
+                            "OPEN_WRITE_CRASH",
+                            type(exc).__name__,
+                            status=Status.INTERNAL,
+                            notify=False,
                         )
-                        raise self._conn_closed() from None
+                        self._reset_stream(
+                            st,
+                            Status.INTERNAL,
+                            "open_write_crash",
+                            notify=False,
+                        )
+                        self._request_stop(err)
+                        raise StreamError("CONN_CLOSED", str(err)) from None
 
                     if not written:
                         self._reset_stream(
@@ -627,14 +641,21 @@ class Session:
                             "open_write_failed",
                             notify=False,
                         )
-                        raise self._conn_closed()
+                        self._request_stop(
+                            TransportError(
+                                "OPEN_WRITE_FAILED",
+                                status=Status.UNAVAILABLE,
+                                notify=False,
+                            )
+                        )
+                        raise StreamError("CONN_CLOSED", "open_write_failed")
+
                     return st
 
         except asyncio.TimeoutError:
             if scope.expired():
                 raise StreamError("OPEN_TIMEOUT", "deadline") from None
             raise
-
     def _grant_window(self, stream: Stream, credits: int) -> None:
         if not stream.is_reset and not self._stop_ev.is_set() and self._ctl is not None:
             self._ctl.enqueue_credit(stream._stream_id, credits)

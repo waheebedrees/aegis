@@ -194,8 +194,11 @@ class StreamMultiplexer:
             while self._pending:
                 sid, st = next(iter(self._pending.items()))
                 del self._pending[sid]
-                if not st.is_reset and self._streams.get(sid) is st:
+                if not st.is_reset  and self._streams.get(sid) is st:
                     return st
+                
+            if self._host.is_stopping:
+                raise StreamError("CONN_CLOSED")          
             self._accept_ev.clear()
             if self._pending or self._host.is_stopping:
                 continue

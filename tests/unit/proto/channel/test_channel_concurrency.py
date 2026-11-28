@@ -313,3 +313,21 @@ async def test_sustained_ping_pong_throughput():
         m = await client.recv_message(timeout=5)
         assert m.data == f"p{i}".encode()
     await task
+
+async def test_context_manager_reports_crash_correctly():
+    import contextlib
+    client, server, *_ = await channel_duo(Mode.BIDI, config=FRAG)
+
+    async def server_handler():
+        async with server:
+            _ = await server.recv_message()
+            raise RuntimeError("handler crashed")
+
+    task = asyncio.create_task(server_handler())
+
+    await client.send(b"request")
+    with pytest.raises(ChannelError):
+        await client.recv_message()
+
+    with contextlib.suppress(Exception):
+        await task 

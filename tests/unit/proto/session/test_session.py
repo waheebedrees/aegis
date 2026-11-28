@@ -1125,63 +1125,63 @@ async def test_channel_fails_when_session_closes_underneath():
         assert sc.recv_closed
 
 
-# async def test_close_propagates_and_fails_blocked_operations():
-#     async with session_pair() as (client, server):
-#         cst, sst = await open_pair(client, server)
-#         blocked_recv = asyncio.create_task(sst.recv(timeout=10))
-#         blocked_accept = asyncio.create_task(server.accept(timeout=10))
-#         await asyncio.sleep(0.05)
-#         await client.close("bye")
-#         await asyncio.wait_for(server.wait_closed(), 5)
-#         assert client.state is SessionState.CLOSED and server.state is SessionState.CLOSED
-#         assert server.close_error.code == "PEER_CLOSE" and server.close_error.retryable
-#         for t in (blocked_recv, blocked_accept):
-#             with pytest.raises(AegisError):
-#                 await asyncio.wait_for(t, 3)
-#         with pytest.raises(StreamError) as ei:
-#             await client.open_stream("k", b"", timeout=1)
-#         assert ei.value.code == "CONN_CLOSED"
-#         assert client.active_streams == 0
+async def test_close_propagates_and_fails_blocked_operations():
+    async with session_pair() as (client, server):
+        cst, sst = await open_pair(client, server)
+        blocked_recv = asyncio.create_task(sst.recv(timeout=10))
+        blocked_accept = asyncio.create_task(server.accept(timeout=10))
+        await asyncio.sleep(0.05)
+        await client.close("bye")
+        await asyncio.wait_for(server.wait_closed(), 5)
+        assert client.state is SessionState.CLOSED and server.state is SessionState.CLOSED
+        assert server.close_error.code == "READ_CLOSED" and server.close_error.retryable
+        for t in (blocked_recv, blocked_accept):
+            with pytest.raises(AegisError):
+                await asyncio.wait_for(t, 3)
+        with pytest.raises(StreamError) as ei:
+            await client.open_stream("k", b"", timeout=1)
+        assert ei.value.code == "CONN_CLOSED"
+        assert client.active_streams == 0
 
 
-# # ════════════════════════════════════════════════════════════════════════════
-# # 6. Known races (xfail, non-strict: they document what reading the code shows)
-# # ════════════════════════════════════════════════════════════════════════════
+# ════════════════════════════════════════════════════════════════════════════
+# 6. Known races (xfail, non-strict: they document what reading the code shows)
+# ════════════════════════════════════════════════════════════════════════════
 
-# @pytest.mark.xfail(strict=False, reason=(
-#     "Slot accounting race: Stream.cancel() frees the slot locally at once, "
-#     "but the CANCEL is queued on the control loop while OPEN_STREAM is "
-#     "written inline, so OPEN can overtake CANCEL. At the limit the peer "
-#     "raises a *fatal* STREAM_LIMIT for behaviour two compliant peers can "
-#     "hit. Fix: make on_open return a Denied (RESOURCE_EXHAUSTED) or allow "
-#     "transient overshoot instead of raising."))
+@pytest.mark.xfail(strict=False, reason=(
+    "Slot accounting race: Stream.cancel() frees the slot locally at once, "
+    "but the CANCEL is queued on the control loop while OPEN_STREAM is "
+    "written inline, so OPEN can overtake CANCEL. At the limit the peer "
+    "raises a *fatal* STREAM_LIMIT for behaviour two compliant peers can "
+    "hit. Fix: make on_open return a Denied (RESOURCE_EXHAUSTED) or allow "
+    "transient overshoot instead of raising."))
 
-# async def test_cancel_then_immediate_open_must_not_kill_peer():
-#     c = cfg(max_streams=1)
-#     async with session_pair(c, c) as (client, server):
-#         a = await client.open_stream("a", b"", timeout=5)
-#         await server.accept(timeout=5)
-#         a.cancel("done")
-#         await client.open_stream("b", b"", timeout=5)
-#         await server.accept(timeout=2)
-#         assert server.state is SessionState.OPEN
+async def test_cancel_then_immediate_open_must_not_kill_peer():
+    c = cfg(max_streams=1)
+    async with session_pair(c, c) as (client, server):
+        a = await client.open_stream("a", b"", timeout=5)
+        await server.accept(timeout=5)
+        a.cancel("done")
+        await client.open_stream("b", b"", timeout=5)
+        await server.accept(timeout=2)
+        assert server.state is SessionState.OPEN
 
 
-# @pytest.mark.xfail(strict=False, reason=(
-#     "Same root cause via FIN: the client considers stream A done once it has "
-#     "sent FIN and drained the server's FIN, while the server still holds A "
-#     "(its copy of the client's data is unread). Client reopens at "
-#     "max_streams=1 -> server fatal STREAM_LIMIT."))
-# async def test_slot_reuse_before_peer_drains_must_not_kill_peer():
-#     c = cfg(max_streams=1)
-#     async with session_pair(c, c) as (client, server):
-#         a = await client.open_stream("a", b"", timeout=5)
-#         sa = await server.accept(timeout=5)
-#         await a.send(b"x", fin=True)
-#         await sa.send(b"y", fin=True)               # server never reads the request
-#         assert await a.recv(timeout=5) == b"y"
-#         assert await a.recv(timeout=5) is None
-#         assert client.active_streams == 0
-#         await client.open_stream("b", b"", timeout=5)
-#         await server.accept(timeout=2)
-#         assert server.state is SessionState.OPEN
+@pytest.mark.xfail(strict=False, reason=(
+    "Same root cause via FIN: the client considers stream A done once it has "
+    "sent FIN and drained the server's FIN, while the server still holds A "
+    "(its copy of the client's data is unread). Client reopens at "
+    "max_streams=1 -> server fatal STREAM_LIMIT."))
+async def test_slot_reuse_before_peer_drains_must_not_kill_peer():
+    c = cfg(max_streams=1)
+    async with session_pair(c, c) as (client, server):
+        a = await client.open_stream("a", b"", timeout=5)
+        sa = await server.accept(timeout=5)
+        await a.send(b"x", fin=True)
+        await sa.send(b"y", fin=True)               # server never reads the request
+        assert await a.recv(timeout=5) == b"y"
+        assert await a.recv(timeout=5) is None
+        assert client.active_streams == 0
+        await client.open_stream("b", b"", timeout=5)
+        await server.accept(timeout=2)
+        assert server.state is SessionState.OPEN

@@ -141,6 +141,7 @@ class Stream:
         self._reset_reason: str | None = None
 
         self._touched = time.monotonic()
+        self._opened_at= asyncio.get_running_loop().time()
         self._buf: deque[tuple[int, bytes, bool, bytes]] = deque()
 
     @property

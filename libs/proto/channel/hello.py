@@ -143,6 +143,7 @@ class ChannelHello:
         return None
 
     def encode(self, registry: HeaderRegistry = HELLO_REGISTRY) -> bytes:
+
         fields: list[TLVEntry] = [
             TLVEntry(HelloTag.MODE, bytes((self.mode,)), True),
             TLVEntry(

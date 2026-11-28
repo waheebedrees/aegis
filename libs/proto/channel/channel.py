@@ -474,6 +474,18 @@ class Channel:
                 f"{self.mode.name} allows {side.limit} send(s)",
             )
 
+    async def request(
+        self,
+        payload: bytes,
+        *,
+        headers: tuple[TLVEntry, ...] = (),
+        end: bool = False,
+        timeout: float | None = None,
+        reply_timeout: float | None = None,
+    ) -> Message | None:
+        await self.send(payload, headers=headers, end=end, timeout=timeout)
+        return await self.recv_message(timeout=reply_timeout)
+
     async def send(
         self,
         payload: bytes,
@@ -846,6 +858,7 @@ class Channel:
 
         payload = hello.encode(registry=cfg.hello_registry)
         rem = None if deadline is None else max(0.0, deadline - time.monotonic())
+        print(f"rem:{rem}")
         if rem is not None and rem <= 0:
             raise ProtocolError(Status.DEADLINE_EXCEEDED, "channel deadline")
         try:
