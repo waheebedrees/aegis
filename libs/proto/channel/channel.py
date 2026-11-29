@@ -858,7 +858,6 @@ class Channel:
 
         payload = hello.encode(registry=cfg.hello_registry)
         rem = None if deadline is None else max(0.0, deadline - time.monotonic())
-        print(f"rem:{rem}")
         if rem is not None and rem <= 0:
             raise ProtocolError(Status.DEADLINE_EXCEEDED, "channel deadline")
         try:

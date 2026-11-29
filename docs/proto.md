@@ -1,5 +1,7 @@
 # Wire Protocol & Messaging (`libs/proto`)
 
+> **Note:** This document describes the **currently implemented M1** `libs/proto` messaging layer. For the normative **Layers 5–7 Draft v1.1 protocol specification** (including target L5/L6 separation, typed calls, contracts, core services, and M1b–M7 milestones), see [mesh-protocol.md](./mesh-protocol.md).
+
 The **proto** package implements the secure, mode-enforced, deadline-aware application messaging layer for Aegis. It sits between the L4 stream transport (`libs/proto/stream`) and application-level workloads, providing structured envelope framing, type-safe TLV metadata headers, anti-bomb deserialization codecs, message fragmentation, and canonical error dispatch.
 
 ```
