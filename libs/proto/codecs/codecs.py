@@ -532,6 +532,23 @@ class CodecRegistry:
             raise ProtocolError(Status.UNSUPPORTED_MEDIA, f"no codec for {content_type!r}"[:80])
         return c
 
+    def negotiate(self, requested: str, accept: tuple[str, ...] = ()) -> Codec:
+        """Pick the best codec for a channel.
+
+        Tries *requested* first (from ``hello.content_type``), then each
+        content type in *accept* (from ``hello.accept_types``) in order.
+        Raises ``UNSUPPORTED_MEDIA`` if nothing matches.
+        """
+        if requested in self._by_ct:
+            return self._by_ct[requested]
+        for ct in accept:
+            if ct in self._by_ct:
+                return self._by_ct[ct]
+        raise ProtocolError(
+            Status.UNSUPPORTED_MEDIA,
+            f"no codec for {requested!r}"[:80],
+        )
+
     def content_types(self) -> tuple[str, ...]:
         return tuple(sorted(self._by_ct))
 
