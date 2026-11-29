@@ -1,6 +1,6 @@
 # Aegis Mesh Protocol — Layers 5–7 Specification
 
-**Status:** Draft v1.1 (supersedes `dev/specs.md`)  
+**Status:** Draft v1.1 
 **Scope:** Channel layer (L5), RPC runtime (L6), and application contract model (L7)  
 **Related Specifications:**  
 - [transport.md](./transport.md) — L4 multiplexed stream transport, byte flow control, and SPIFFE mTLS  
