@@ -321,38 +321,6 @@ def method(
     return decorator
 
 
-def unary(
-    name: str,
-    *,
-    request_schema: str = "",
-    response_schema: str = "",
-    max_message_bytes: int | None = None,
-    requires_capability: str | None = None,
-    idempotent: bool = False,
-) -> Callable:
-    """Method decorator: marks an async method as a service endpoint.
-
-    Usage::
-
-        @method("DoThing", mode=Mode.UNARY, idempotent=True)
-        async def do_thing(self, call: ServerCall) -> None:
-            ...
-    """
-    _validate_method_name(name)
-
-    def decorator(fn: Callable) -> Callable:
-        fn._aegis_method_meta = {  # type: ignore[attr-defined]
-            "name": name,
-            "mode": Mode.UNARY,
-            "request_schema": request_schema,
-            "response_schema": response_schema,
-            "max_message_bytes": max_message_bytes,
-            "requires_capability": requires_capability,
-            "idempotent": idempotent,
-        }
-        return fn
-
-    return decorator
 
 def unary(
     name: str,
