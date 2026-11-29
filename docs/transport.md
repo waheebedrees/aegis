@@ -1,25 +1,26 @@
 
 # Transport — v4 stack
 
-The transport is three layers, each fail-closed against its own attack
-surface. They compose: `tls.py` establishes an authenticated, exporter-separated
-connection; `frame.py` encodes/decodes bounded length-prefixed frames over it;
-`stream_session.py` multiplexes authenticated streams with flow control,
-keepalive, and per-stream cancellation.
+The transport is fail-closed across three integrated layers. They compose:
+`libs/proto/tls/tls.py` and `libs/proto/crypto/kdf.py` establish an authenticated,
+exporter-separated connection with SPIFFE identity verification; `libs/transport/frame.py`
+encodes/decodes bounded length-prefixed frames; and `libs/proto/stream/` (`session.py`,
+`stream.py`, `multiplexer.py`, `port.py`, `config.py`) multiplexes authenticated
+streams with window-based flow control, ping keepalive, and per-stream cancellation.
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
-│  Application                                                    │
-│    Transport.open_stream / accept; Stream.send / recv / aclose │
+│  Application Messaging (libs/proto/channel)                    │
+│    Channel.send / recv / aclose; Envelope & TLVs; Anti-bomb     │
 ├─────────────────────────────────────────────────────────────────┤
-│  stream_session.py — multiplexing, flow control, keepalive      │
-│    Transport.establish → _reader_loop + _ping_loop + _control_loop │
+│  libs/proto/stream/ — Multiplexing, Flow Control, Keepalive     │
+│    Session • Stream • StreamMultiplexer • ControlPlane • Host   │
 ├─────────────────────────────────────────────────────────────────┤
-│  frame.py — bounded wire format, per-type FrameSpec validation  │
+│  libs/transport/frame.py — Bounded wire format, FrameSpec       │
 │    FrameReader.read_frame / FrameWriter.write_frame             │
 ├─────────────────────────────────────────────────────────────────┤
-│  tls.py — TLS 1.3 peer identity + exporter split                │
-│    TlsConnection.wrap / awrap → peer_id + SessionSecrets       │
+│  libs/proto/tls/ & libs/proto/crypto/ — TLS 1.3 & HKDF Split    │
+│    TlsConnection.wrap / awrap → peer_id + SessionSecrets        │
 ├─────────────────────────────────────────────────────────────────┤
 │  asyncio.StreamReader / StreamWriter (TLS socket underneath)   │
 └─────────────────────────────────────────────────────────────────┘
@@ -29,7 +30,7 @@ Every layer *assumes its caller is compliant* and *rejects non-compliant peers
 before the next layer sees the input*. The frame layer never trusts a length
 it hasn't bounded; the session layer never trusts a `seq` it hasn't checked;
 the TLS layer never trusts a `peer_id` it hasn't extracted from a verified
-cert.
+cert; and the crypto layer enforces strict RFC 5869 HKDF separation.
 
 ---
 
@@ -103,21 +104,28 @@ returns an *attacker-supplied* certificate when `verify_mode != CERT_REQUIRED`.
 A missing `context` attribute is a hard error, not a "skip the check" — the
 comment in the source says this explicitly and it's correct.
 
-### 2.2 The three-secret split
+### 2.2 The three-secret split (`libs/proto/crypto/kdf.py`)
 
-The raw 32-byte RFC 9266 exporter is a single value. It's used three times:
+The raw 32-byte RFC 9266 exporter is consumed once and expanded into three independent,
+domain-separated secrets via RFC 5869 HKDF:
 
+```python
+# 1. HKDF-Extract: salt binds protocol version and negotiated ALPN
+salt = b"aegis-session-v1:" + alpn.encode("ascii")
+prk  = hkdf_extract(salt=salt, ikm=raw_exporter)
+
+# 2. Length-prefixed, domain-separated info encoding:
+# PROTOCOL_NAME (b"aegis") + KEY_SCHEDULE_VERSION (1) + len(alpn) + alpn + len(purpose) + purpose
+def info(purpose: bytes) -> bytes:
+    return b"aegis\x01" + bytes((len(alpn),)) + alpn.encode("ascii") + bytes((len(purpose),)) + purpose
+
+# 3. HKDF-Expand: three independent 32-byte secrets
+channel_binding = hkdf_expand(prk, info=info(b"channel-binding"), length=32)
+stream_ikm_c2s  = hkdf_expand(prk, info=info(b"stream-c2s"), length=32)
+stream_ikm_s2c  = hkdf_expand(prk, info=info(b"stream-s2c"), length=32)
 ```
-raw_exporter  = SSLSocket.export_keying_material(
-                    b"EXPORTER-Channel-Binding", None, 32)
-prk           = HMAC-SHA256(b"aegis-exporter-root-v4:" + alpn, raw_exporter)
-channel_binding = HMAC-SHA256(prk, b"aegis-cb-v4\x01")
-stream_ikm_c2s  = HMAC-SHA256(prk, b"aegis-stream-c2s-v4\x02")
-stream_ikm_s2c  = HMAC-SHA256(prk, b"aegis-stream-s2c-v4\x03")
-```
 
-This is a simplified HKDF: Extract once, Expand three times with distinct
-labels. The properties:
+The properties:
 
 1. **`channel_binding` is one-way from the stream keys.** Disclosing the
    channel binding (it appears in PoPs, evidence records, audit logs) leaks
@@ -126,16 +134,13 @@ labels. The properties:
 2. **Send and receive stream keys are independent.** A peer that somehow
    obtained our `send_ikm` still can't verify our received chunks (they're
    keyed by `recv_ikm = peer's send_ikm`), and can't reflect our own chunks
-   back at us (`HmacStreamSigner` uses distinct keys per direction).
-3. **Versioned labels.** The `-v4` suffix means a wire version bump
-   (`WIRE_VERSION = 4` → `5`) changes all four labels simultaneously. A peer
-   speaking v4 cannot verify any v5 chunk, even with the same exporter.
+   back at us (`HmacStreamSigner` in `libs/proto/crypto/signer.py` uses distinct keys per direction).
+3. **Domain & Version Separation.** The length-prefixed encoding prevents canonicalization
+   collisions, while `KEY_SCHEDULE_VERSION` and `alpn` ensure complete cryptographic
+   isolation between versions and protocol profiles.
 
-`_derive_session_secrets` copies the raw exporter into a `bytearray`,
-computes the three secrets, then zeroes the `bytearray` in `finally`. The
-`prk` is `bytes` and cannot be scrubbed; the docstring flags this. For a
-strict zeroization posture, change `native_exporter` to write into a
-caller-supplied `bytearray` (§14, D5).
+`derive_session_secrets` consumes the 32-byte exporter material, returns a `SessionSecrets`
+instance, and exposes `.for_role(is_client=...)` returning `(send_ikm, recv_ikm)`.
 
 ### 2.3 The SPIFFE adapter
 
@@ -300,7 +305,17 @@ the same transport might use DATA for something else.
 
 ---
 
-## 4. Layer 3 — Stream session (`stream_session.py`)
+## 4. Layer 3 — Stream Session (`libs/proto/stream/`)
+
+The stream layer multiplexes bidirectional byte streams over the single mTLS connection.
+In modern Aegis, this layer is modularized under `libs/proto/stream/` to cleanly separate
+concerns:
+
+* **`Session` (`session.py`)**: Owns connection state, handshake negotiation (`Session.establish`), frame dispatch, and user stream factory methods (`open_stream`, `accept`).
+* **`ControlPlane` (`session.py`)**: Encapsulates control-plane state (coalesced WINDOW_UPDATE credits, CANCEL queue, PONG buffer) and background supervision tasks.
+* **`StreamMultiplexer` (`multiplexer.py`)**: Manages the stream registry (`_streams`), stream allocation limits, window quotas, and the retired-stream tombstone ring.
+* **`Stream` (`stream.py`)**: Provides the `ByteStream` interface (`send`, `recv`, `aclose`), chunk sequencing, and per-chunk HMAC authentication.
+* **`Host` Protocol (`port.py`)**: Abstract interface decoupling the transport frame layer from session and control-plane logic.
 
 ### 4.1 Role model
 
@@ -311,45 +326,42 @@ the same transport might use DATA for something else.
 The strict increase (`sid > _last_peer_sid`) plus the odd rule (`sid % 2 == 1`)
 means `_last_peer_sid` monotonically increases and every accepted sid is
 unique. A client that accidentally reuses an id after a transport restart is
-caught by the retirement ring (§4.6), not by `_last_peer_sid` — which is why
-the retirement ring exists.
+caught by the retirement ring (`_retired` ring buffer in `StreamMultiplexer`),
+not by `_last_peer_sid`.
 
 ### 4.2 The handshake
 
-`Transport.establish` does:
+`Session.establish` does:
 
 1. Both sides send `SESSION_INIT` **before** reading. No role ordering
    dependency: the client doesn't wait for the server's `SESSION_INIT`, and
-   vice versa. This eliminates a class of deadlocks (both sides waiting) at
-   the cost of one extra frame in the buffer if the peer fails immediately.
+   vice versa. This eliminates a class of deadlocks at the cost of one extra
+   frame in the buffer if the peer fails immediately.
 2. Both sides read the other's `SESSION_INIT` and validate:
    - `version == PROTOCOL_VERSION` (4)
    - `features == FEATURES` (exact; unknown bits rejected)
    - `MIN_MAX_FRAME ≤ max_frame ≤ MAX_FRAME_BYTES`
    - `MIN_STREAM_WINDOW ≤ stream_window ≤ MAX_STREAM_WINDOW`
    - `1 ≤ max_streams ≤ MAX_STREAMS`
-3. Both sides set `_peer_max_frame`, `_peer_window`, `_peer_max_streams`
-   from the peer's advertised values.
-4. Both sides spawn the four worker tasks.
+3. Both sides configure negotiated limits (`_peer_max_frame`, `_peer_window`, `_peer_max_streams`).
+4. Both sides spawn worker loops via `ControlPlane.start()`.
 
 The handshake timeout is `config.handshake_timeout` (default 10s). Any failure
-triggers `_shutdown(..., notify=False)` — no CLOSE is sent, because a peer
-that failed the handshake is not owed a graceful shutdown.
+triggers immediate shutdown without graceful close.
 
 ### 4.3 Worker tasks
 
-Four tasks run concurrently per transport:
+Managed by `ControlPlane`:
 
 | Task | What it does | Termination |
 |---|---|---|
-| `_reader_loop` | `FrameStream.recv` → `_on_frame` (synchronous) | `_stopping` or `StreamClosed` |
-| `_ping_loop` | Send PING every `ping_interval`; fail after 3 unanswered | `_stop_ev` or PING_TIMEOUT |
-| `_control_loop` | Send PONG / CANCEL / WINDOW_UPDATE; single-shot on `_ctl_ev` | `_stopping` |
-| `_expiry_loop` | Wait until `not_after - skew`, then `_request_stop("CERT_EXPIRED")` | Certificate expiry |
+| `_reader_loop` (in `Session`) | `FrameStream.recv` → synchronous frame dispatch | `_stopping` or `StreamClosed` |
+| `run_ping_loop` (in `ControlPlane`) | Send PING every `ping_interval`; fail after 3 unanswered | `stop_event` or PING_TIMEOUT |
+| `run_control_loop` (in `ControlPlane`) | Coalesces & sends PONG / CANCEL / WINDOW_UPDATE on `_event` | `is_stopping` |
+| `expiry_loop` (in `ControlPlane`) | Wait until `not_after - skew`, then triggers `CERT_EXPIRED` | Certificate expiry |
 
-`_supervise` blocks on `_stop_ev` and calls `_shutdown`. If any of the four
-tasks calls `_request_stop`, `_supervise` observes the stop and initiates
-shutdown.
+`drain_workers(timeout=SHUTDOWN_GRACE)` gives worker tasks a clean grace period
+to finish, cancelling stragglers if needed.
 
 `_on_frame` is **synchronous** — no `await` between the frame arriving and the
 state mutation. This is what makes ordering well-defined: `_on_open`
@@ -722,14 +734,15 @@ write. This is simpler and has no queue to overflow.
 ### 10.1 Client
 
 ```python
-from libs.transport.tls import (
+import asyncio
+from libs.proto.tls import (
     SpiffeAdapter,
     TlsConnection,
     TlsPolicy,
     DEFAULT_TLS_POLICY,
 )
-from libs.transport.stream.frame import FrameStream
-from libs.transport.stream.stream_session import Transport, TransportConfig
+from libs.proto.stream.session import Session, TransportConfig
+from libs.proto.errors import StreamError
 
 adapter = SpiffeAdapter(
     peer_id="spiffe://aegis/client/my-client",
@@ -750,28 +763,33 @@ tls = await TlsConnection.awrap(
     adapter=adapter,
     policy=DEFAULT_TLS_POLICY,
 )
-transport = await Transport.establish(
+session = await Session.establish(
     tls,
     TransportConfig(max_streams=32),
     is_client=True,
 )
 
 try:
-    stream = await transport.open_stream(
+    stream = await session.open_stream(
         kind="chat",
         token=capchain_token,
         pop=pop_envelope,
     )
-    await stream.send(b"hello")
+    await stream.send(b"hello", fin=True)
     reply = await stream.recv()
     await stream.aclose()
 finally:
-    await transport.close("done")
+    await session.close("done")
 ```
 
 ### 10.2 Server
 
 ```python
+import asyncio
+from libs.proto.tls import TlsConnection, DEFAULT_TLS_POLICY
+from libs.proto.stream.session import Session, TransportConfig
+from libs.proto.errors import StreamError
+
 async def handle(reader, writer):
     tls = await TlsConnection.awrap(
         reader,
@@ -779,20 +797,20 @@ async def handle(reader, writer):
         adapter=server_adapter,
         policy=DEFAULT_TLS_POLICY,
     )
-    transport = await Transport.establish(
+    session = await Session.establish(
         tls,
         TransportConfig(max_streams=256),
         is_client=False,
     )
     try:
-        while not transport.closed:
-            stream = await transport.accept(timeout=60)
+        while not session.closed:
+            stream = await session.accept(timeout=60)
             asyncio.create_task(handle_stream(stream))
     except StreamError as exc:
         # ACCEPT_TIMEOUT or CONN_CLOSED; either is fine
         pass
     finally:
-        await transport.close("done")
+        await session.close("done")
 ```
 
 ### 10.3 Replacing the signer
@@ -971,18 +989,17 @@ Every function above has a corresponding test in `selftest.py` (or should).
 import asyncio
 import ssl
 
-from libs.transport.tls import (
+from libs.proto.tls import (
     SpiffeAdapter,
     TlsConnection,
     DEFAULT_TLS_POLICY,
 )
-from libs.transport.stream.frame import FrameStream
-from libs.transport.stream.stream_session import (
-    Stream,
-    StreamError,
-    Transport,
+from libs.proto.stream.session import (
+    Session,
     TransportConfig,
 )
+from libs.proto.stream.stream import Stream
+from libs.proto.errors import StreamError
 
 
 async def serve(reader, writer):
@@ -997,19 +1014,19 @@ async def serve(reader, writer):
     except Exception as exc:
         print("TLS rejected:", exc)
         return
-    transport = await Transport.establish(
+    session = await Session.establish(
         tls,
         TransportConfig(max_streams=64),
         is_client=False,
     )
     try:
-        while not transport.closed:
-            stream = await transport.accept(timeout=60)
+        while not session.closed:
+            stream = await session.accept(timeout=60)
             asyncio.create_task(handle_stream(stream))
     except StreamError:
         pass
     finally:
-        await transport.close("done")
+        await session.close("done")
 
 
 async def handle_stream(stream: Stream):
@@ -1050,18 +1067,18 @@ async def connect():
         server_hostname=None,
     )
     tls = await TlsConnection.awrap(reader, writer, adapter=adapter)
-    transport = await Transport.establish(
+    session = await Session.establish(
         tls,
         TransportConfig(max_streams=32),
         is_client=True,
     )
     try:
-        stream = await transport.open_stream(kind="chat")
+        stream = await session.open_stream(kind="chat")
         await stream.send(b"hello", fin=True)
         async for chunk in recv_all(stream):
             ...
     finally:
-        await transport.close("done")
+        await session.close("done")
 ```
 
 Notes:
@@ -1069,7 +1086,7 @@ Notes:
 - `TlsConnection.awrap` closes the writer on any failure. `awrap` is the async
   version; the sync `wrap` closes the writer but does not await
   `writer.wait_closed()`. Prefer `awrap` in asyncio code.
-- `Transport.establish` is a classmethod. Do not construct `Transport(...)`
+- `Session.establish` is a classmethod. Do not construct `Session(...)`
   directly.
 - `stream.send(b"", fin=True)` sends a zero-length FIN. `recv()` returns
   `b""` for a zero-length chunk and `None` for "peer sent FIN and buffer is

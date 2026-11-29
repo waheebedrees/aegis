@@ -48,11 +48,11 @@ Aegis enforces a 5-layer fail-closed stack where no layer trusts unverified inpu
 │  Layer 4: Capability & Admission Control (libs/capchain)                     │
 │    Capchain tokens (Ed25519) • PoP • Budget Ledger • Audit Evidence Log       │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│  Layer 3: Hardened Wire Protocol & Messaging (libs/proto)                     │
-│    Envelope Framing (6B prefix + TLV) • Anti-bomb Codecs (JSON/CBOR) • Status │
+│  Layer 3: Hardened Wire Protocol & Messaging (libs/proto/channel & codecs)   │
+│    Envelope Framing (6B + TLV) • Anti-bomb Codecs • Modes • Fragmenter       │
 ├──────────────────────────────────────────────────────────────────────────────┤
-│  Layer 2: Fail-Closed Transport Fabric (libs/transport)                       │
-│    Stream Multiplexing • Bounded Frames • TLS 1.3 mTLS • Exporter HKDF Split │
+│  Layer 2: Fail-Closed Transport Fabric (libs/proto/stream, tls, crypto)      │
+│    Stream Multiplexing • Bounded Frames • TLS 1.3 mTLS • HKDF Exporter Split │
 ├──────────────────────────────────────────────────────────────────────────────┤
 │  Layer 1: Identity & Attestation (libs/agentid & SPIFFE/SPIRE)                │
 │    Hardware/Node x509pop • SVID X.509 Rotation • Zero-Downtime Socket Watchers│
@@ -428,13 +428,21 @@ aegis/
 ├── config/                    # Cluster governance & node configurations
 ├── deploy/                    # Deployment profiles (SPIRE server/agent configs)
 ├── docs/                      # In-depth engineering specifications
-│   ├── capchain.md            # Complete Capchain v2 protocol specification
-│   └── transport.md           # Transport v4 layer specification
+│   ├── capchain.md            # Complete Capchain v2 capability protocol specification
+│   ├── proto.md               # Wire protocol, messaging, codecs & channels specification
+│   └── transport.md           # Transport v4 layer & multiplexing specification
 ├── libs/                      # Core cryptographic & protocol libraries
 │   ├── agentid/               # Zero-downtime SPIFFE identity & SVID manager
 │   ├── capchain/              # Capability chains, gateway & checkpoint stores
-│   ├── proto/                 # Envelopes, TLVs, codecs (CBOR/JSON), channels
-│   └── transport/             # TLS 1.3, exporter split, stream multiplexer
+│   ├── proto/                 # Wire protocol, messaging, codecs, crypto & transport
+│   │   ├── channel/           # Mode-enforced Channel, envelopes, TLVs, fragmentation
+│   │   ├── codecs/            # Anti-bomb Raw, JSON, CBOR codecs with limits
+│   │   ├── crypto/            # RFC 5869 HKDF key derivation, stream HMAC signers
+│   │   ├── stream/            # Multiplexed L4 sessions, flow control, keepalive
+│   │   ├── tls/               # TLS 1.3 mTLS & SPIFFE peer verification
+│   │   ├── net.py             # Listener, Dialer, connection orchestration
+│   │   └── errors.py          # Unified canonical status and error hierarchy
+│   └── transport/             # Bounded length-prefixed frame codec (`frame.py`)
 ├── scripts/                   # PKI and SPIRE cluster lifecycle automation
 ├── tests/                     # Unit, integration, and property-based test suites
 ├── docker-compose.yml         # Dev cluster definition (SPIRE, Postgres, Redis)
