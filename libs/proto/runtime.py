@@ -328,9 +328,7 @@ class MeshNode:
     ) -> None:
         self._spec = spec
         self._services = service_registry
-        self._codecs = (
-            codec_registry if codec_registry is not None else DEFAULT_CODECS
-        )
+        self._codecs = codec_registry if codec_registry is not None else DEFAULT_CODECS
         self._interceptors = interceptors
         self._config = config if config is not None else MeshConfig()
         self._dialer: Dialer | None = None
@@ -374,26 +372,20 @@ class MeshNode:
                 await self._listener.close()
                 self._listener = None
 
-    async def _handle_stream(
-        self, session: Session, stream: Stream
-    ) -> None:
+    async def _handle_stream(self, session: Session, stream: Stream) -> None:
         """Dispatch one incoming stream to the right service handler."""
         kind = stream.kind
 
         # 1. Resolve service by kind
         svc = self._services.resolve(kind)
         if svc is None:
-            log.debug(
-                "unknown service kind=%s peer=%s", kind, session.peer_id
-            )
+            log.debug("unknown service kind=%s peer=%s", kind, session.peer_id)
             stream.cancel(f"unsupported_protocol:{kind}"[:64])
             return
 
         # 2. Accept channel — decode ChannelHello
         try:
-            channel = await accept_channel(
-                stream, config=self._config.channel_config
-            )
+            channel = await accept_channel(stream, config=self._config.channel_config)
         except ProtocolError as exc:
             log.warning(
                 "bad channel hello kind=%s peer=%s: %s",
@@ -428,17 +420,13 @@ class MeshNode:
             with contextlib.suppress(Exception):
                 await channel.fail(
                     Status.INVALID_ARGUMENT,
-                    f"mode mismatch: {hello.mode.name} vs {method_def.mode.name}"[
-                        :64
-                    ],
+                    f"mode mismatch: {hello.mode.name} vs {method_def.mode.name}"[:64],
                 )
             return
 
         # 6. Negotiate codec
         try:
-            codec = self._codecs.negotiate(
-                hello.content_type, hello.accept_types
-            )
+            codec = self._codecs.negotiate(hello.content_type, hello.accept_types)
         except ProtocolError:
             with contextlib.suppress(Exception):
                 await channel.fail(
@@ -450,9 +438,7 @@ class MeshNode:
         # 7. Build ServerCall and run handler through interceptor chain
         call = ServerCall(channel, codec, method_def)
         try:
-            await _run_server_interceptors(
-                call, self._interceptors, method_def.handler
-            )
+            await _run_server_interceptors(call, self._interceptors, method_def.handler)
         except ChannelError:
             pass  # already terminal
         except Exception:
@@ -484,11 +470,7 @@ class MeshNode:
     ) -> Any:
         """Unary RPC: send one request, receive one response."""
         ct = content_type or self._config.default_content_type
-        dl = (
-            deadline_ms
-            if deadline_ms is not None
-            else self._config.default_deadline_ms
-        )
+        dl = deadline_ms if deadline_ms is not None else self._config.default_deadline_ms
 
         hello = ChannelHello(
             mode=Mode.UNARY,
@@ -531,11 +513,7 @@ class MeshNode:
         """Open a streaming channel. Returns a ClientCall for the caller
         to drive. Use as a context manager for automatic cleanup."""
         ct = content_type or self._config.default_content_type
-        dl = (
-            deadline_ms
-            if deadline_ms is not None
-            else self._config.default_deadline_ms
-        )
+        dl = deadline_ms if deadline_ms is not None else self._config.default_deadline_ms
 
         hello = ChannelHello(
             mode=mode,
@@ -587,9 +565,7 @@ class MeshNode:
             with contextlib.suppress(Exception):
                 await session.close("publish_done")
 
-    async def _dial(
-        self, target: str, *, timeout: float | None = None
-    ) -> Session:
+    async def _dial(self, target: str, *, timeout: float | None = None) -> Session:
         """Dial a peer. M5 will add session pooling."""
         if self._dialer is None:
             self._dialer = Dialer(self._spec)
@@ -607,9 +583,7 @@ class MeshNode:
         self._draining = False
         log.info("MeshNode resumed")
 
-    async def shutdown(
-        self, reason: str = "", *, grace: float = 5.0
-    ) -> None:
+    async def shutdown(self, reason: str = "", *, grace: float = 5.0) -> None:
         """Graceful shutdown: drain → close listener → close dialer."""
         self._draining = True
         log.info("MeshNode shutting down: %s", reason or "(no reason)")

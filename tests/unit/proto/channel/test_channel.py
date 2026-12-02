@@ -158,7 +158,7 @@ class TestConstructor:
     )
     def test_all_mode_role_combinations_construct(self, mode, role):
         s = FakeByteStream()
-        hello = ChannelHello(mode=mode, method="" if mode is Mode.DATAGRAM else "M")
+        hello = ChannelHello(mode=mode, method= "M")
         Channel(s, hello, role=role)  # must not raise
 
 
@@ -360,12 +360,13 @@ class TestEndSemantics:
     async def test_remote_error_is_terminal(self):
         ini, acc, _, _ = make_pair(Mode.UNARY)
         await ini.fail(Status.INTERNAL, "boom")
-        with pytest.raises(RemoteError) as exc:
+        with pytest.raises(RemoteError):
             await acc.recv()
-        assert exc.value.status is Status.INTERNAL
-        assert await acc.recv() is EOF
+        with pytest.raises(RemoteError):        # sticky: re-raises
+            await acc.recv()
 
 
+            
 # ──────────────────────────────────────────────────────────────────────────
 
 

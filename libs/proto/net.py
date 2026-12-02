@@ -406,7 +406,7 @@ class Dialer:
 
 async def serve(
     listener: Listener,
-    handle_stream: Callable[["Session","Stream"], Awaitable[None]],
+    handle_stream: Callable[["Session", "Stream"], Awaitable[None]],
     *,
     on_session_error: Callable[[Session, BaseException], None] | None = None,
 ) -> None:
@@ -424,7 +424,7 @@ async def serve(
 
     async def per_stream(session: Session, stream: Stream) -> None:
         try:
-            await handle_stream(session ,stream)
+            await handle_stream(session, stream)
         except asyncio.CancelledError:
             raise
         except Exception as exc:

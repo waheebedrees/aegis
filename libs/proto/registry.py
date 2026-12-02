@@ -37,9 +37,7 @@ __all__ = [
 
 # Kind format:  <namespace>.<service>/v<major>
 # Examples:     aegis.meta/v1, agent.task/v1, my-domain.foo/v2
-_KIND_RE = re.compile(
-    r"^[a-z][a-z0-9_-]*(?:\.[a-z][a-z0-9_-]*)*/v[1-9][0-9]*$"
-)
+_KIND_RE = re.compile(r"^[a-z][a-z0-9_-]*(?:\.[a-z][a-z0-9_-]*)*/v[1-9][0-9]*$")
 _MAX_KIND_LEN = 64
 _MAX_METHOD_LEN = 128
 
@@ -53,10 +51,7 @@ def _validate_kind(kind: str) -> None:
     if not kind or len(kind) > _MAX_KIND_LEN:
         raise ValueError(f"kind length must be in 1..{_MAX_KIND_LEN}")
     if not _KIND_RE.match(kind):
-        raise ValueError(
-            f"invalid kind format: {kind!r} "
-            f"(expected <namespace>.<service>/v<major>)"
-        )
+        raise ValueError(f"invalid kind format: {kind!r} (expected <namespace>.<service>/v<major>)")
 
 
 def _validate_method_name(name: str) -> None:
@@ -79,14 +74,10 @@ class Interceptor:
     terminate with a Status before the handler is entered.
     """
 
-    async def server(
-        self, call: Any, nxt: Callable[..., Awaitable[None]]
-    ) -> None:
+    async def server(self, call: Any, nxt: Callable[..., Awaitable[None]]) -> None:
         await nxt(call)
 
-    async def client(
-        self, call: Any, nxt: Callable[..., Awaitable[None]]
-    ) -> None:
+    async def client(self, call: Any, nxt: Callable[..., Awaitable[None]]) -> None:
         await nxt(call)
 
 
@@ -119,9 +110,7 @@ class MethodDef:
                 or self.max_message_bytes < 1
             ):
                 raise ValueError("max_message_bytes must be a positive int")
-        if self.requires_capability is not None and not isinstance(
-            self.requires_capability, str
-        ):
+        if self.requires_capability is not None and not isinstance(self.requires_capability, str):
             raise TypeError("requires_capability must be str or None")
         if not isinstance(self.idempotent, bool):
             raise TypeError("idempotent must be bool")
@@ -146,13 +135,8 @@ class ServiceDef:
             if not isinstance(mdef, MethodDef):
                 raise TypeError(f"methods[{name!r}] must be a MethodDef")
             if name != mdef.name:
-                raise ValueError(
-                    f"method key {name!r} != MethodDef.name {mdef.name!r}"
-                )
-        if (
-            not isinstance(self.default_content_type, str)
-            or not self.default_content_type
-        ):
+                raise ValueError(f"method key {name!r} != MethodDef.name {mdef.name!r}")
+        if not isinstance(self.default_content_type, str) or not self.default_content_type:
             raise ValueError("default_content_type must be non-empty str")
         if not isinstance(self.features, frozenset):
             raise TypeError("features must be a frozenset[str]")
@@ -175,9 +159,7 @@ class ServiceRegistry:
     def register(self, svc: ServiceDef) -> None:
         """Register a service by its kind. Rejects duplicates."""
         if self._frozen:
-            raise ProtocolError(
-                Status.FAILED_PRECONDITION, "service registry frozen"
-            )
+            raise ProtocolError(Status.FAILED_PRECONDITION, "service registry frozen")
         if not isinstance(svc, ServiceDef):
             raise TypeError("svc must be a ServiceDef")
         if svc.kind in self._services:
@@ -217,27 +199,15 @@ class ServiceRegistry:
                         "name": m.name,
                         "mode": int(m.mode),
                         "idempotent": m.idempotent,
-                        **(
-                            {"request_schema": m.request_schema}
-                            if m.request_schema
-                            else {}
-                        ),
-                        **(
-                            {"response_schema": m.response_schema}
-                            if m.response_schema
-                            else {}
-                        ),
+                        **({"request_schema": m.request_schema} if m.request_schema else {}),
+                        **({"response_schema": m.response_schema} if m.response_schema else {}),
                     }
-                    for m in sorted(
-                        svc.methods.values(), key=lambda m: m.name
-                    )
+                    for m in sorted(svc.methods.values(), key=lambda m: m.name)
                 ],
                 "content_type": svc.default_content_type,
                 "features": sorted(svc.features),
             }
-            for svc in sorted(
-                self._services.values(), key=lambda s: s.kind
-            )
+            for svc in sorted(self._services.values(), key=lambda s: s.kind)
         ]
 
     # ── Lifecycle ───────────────────────────────────────────────────
@@ -321,7 +291,6 @@ def method(
     return decorator
 
 
-
 def unary(
     name: str,
     *,
@@ -355,21 +324,16 @@ def unary(
 
     return decorator
 
+
 def _build_service_def(instance: object) -> ServiceDef:
     """Build a ServiceDef from a @service / @method-decorated instance."""
     klass = type(instance)
     kind = getattr(klass, "_aegis_service_kind", None)
     if kind is None:
-        raise TypeError(
-            f"{klass.__name__} is not decorated with @service"
-        )
+        raise TypeError(f"{klass.__name__} is not decorated with @service")
 
-    content_type: str = getattr(
-        klass, "_aegis_service_ct", "application/cbor"
-    )
-    features: frozenset[str] = getattr(
-        klass, "_aegis_service_features", frozenset()
-    )
+    content_type: str = getattr(klass, "_aegis_service_ct", "application/cbor")
+    features: frozenset[str] = getattr(klass, "_aegis_service_features", frozenset())
 
     methods: dict[str, MethodDef] = {}
     for attr_name in dir(instance):
@@ -378,9 +342,7 @@ def _build_service_def(instance: object) -> ServiceDef:
         attr = getattr(instance, attr_name, None)
         if attr is None or not callable(attr):
             continue
-        meta: dict[str, Any] | None = getattr(
-            attr, "_aegis_method_meta", None
-        )
+        meta: dict[str, Any] | None = getattr(attr, "_aegis_method_meta", None)
         if meta is None:
             continue
         # attr is a bound method — the handler's self is already bound.
@@ -388,9 +350,7 @@ def _build_service_def(instance: object) -> ServiceDef:
         methods[mdef.name] = mdef
 
     if not methods:
-        raise TypeError(
-            f"{klass.__name__} has no @method-decorated methods"
-        )
+        raise TypeError(f"{klass.__name__} has no @method-decorated methods")
 
     return ServiceDef(
         kind=kind,

@@ -6,8 +6,6 @@ import asyncio
 import logging
 import time
 from collections import deque
-from collections.abc import Callable
-from dataclasses import dataclass
 from typing import Optional
 from libs.proto.crypto.signer import StreamSigner
 from libs.proto.errors import (
@@ -16,7 +14,6 @@ from libs.proto.errors import (
     Status,
     StreamError,
     TransportError,
-    safe_text,
 )
 from libs.proto.stream.stream import SessionHost, Stream
 from libs.proto.stream.config import ChannelInfo, MAX_STALE_BYTES, RETIRED_RING_FACTOR
@@ -111,10 +108,6 @@ class StreamMultiplexer:
     def channel(self) -> ChannelInfo:
         return self._channel
 
-    @property
-    def channel_binding(self) -> bytes:
-        return self._channel.channel_binding
-
     def allocate(
         self,
         kind: str,
@@ -194,11 +187,11 @@ class StreamMultiplexer:
             while self._pending:
                 sid, st = next(iter(self._pending.items()))
                 del self._pending[sid]
-                if not st.is_reset  and self._streams.get(sid) is st:
+                if not st.is_reset and self._streams.get(sid) is st:
                     return st
-                
+
             if self._host.is_stopping:
-                raise StreamError("CONN_CLOSED")          
+                raise StreamError("CONN_CLOSED")
             self._accept_ev.clear()
             if self._pending or self._host.is_stopping:
                 continue

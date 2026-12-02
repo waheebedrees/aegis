@@ -99,10 +99,9 @@ class ChannelHello:
     def __post_init__(self) -> None:
         if not isinstance(self.mode, Mode):
             raise malformed("mode")
-        if self.mode is not Mode.DATAGRAM and not self.method:
-            raise malformed("method required for non-DATAGRAM")
-        if self.method:
-            _ascii(self.method, "method", 1, 128)
+        if not self.method:
+            raise malformed("method required")
+        _ascii(self.method, "method", 1, 128)
         _ascii(self.content_type, "content_type", 1, 64)
         if type(self.deadline_ms) is not int or not 0 <= self.deadline_ms <= 0xFFFFFFFF:
             raise malformed("deadline_ms")
@@ -210,7 +209,7 @@ class ChannelHello:
             else:
                 ext.append(entry)
 
-        for required in (HelloTag.MODE, HelloTag.CONTENT_TYPE):
+        for required in (HelloTag.MODE, HelloTag.CONTENT_TYPE, HelloTag.METHOD):
             if int(required) not in by_tag:
                 raise malformed(f"missing hello field {required.name}")
 

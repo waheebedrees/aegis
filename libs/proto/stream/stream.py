@@ -141,7 +141,7 @@ class Stream:
         self._reset_reason: str | None = None
 
         self._touched = time.monotonic()
-        self._opened_at= asyncio.get_running_loop().time()
+        self._opened_at = asyncio.get_running_loop().time()
         self._buf: deque[tuple[int, bytes, bool, bytes]] = deque()
 
     @property
@@ -155,6 +155,10 @@ class Stream:
     @property
     def peer_id(self) -> str:
         return self._channel.peer_id
+
+    @property
+    def channel_binding(self) -> bytes:
+        return self.channel.channel_binding
 
     @property
     def stream_id(self) -> int:
@@ -180,10 +184,6 @@ class Stream:
     def open_body(self) -> bytes:
         """Signed-and-MAC-protected OPEN body, for PoP binding."""
         return self._open_body
-
-    @property
-    def channel_binding(self) -> bytes:
-        return self._host.channel_binding
 
     @property
     def max_send_chunk(self) -> int:

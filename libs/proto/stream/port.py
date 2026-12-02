@@ -21,12 +21,6 @@ class SessionHost(Protocol):
     Stream) back into Session."""
 
     @property
-    def peer_id(self) -> str: ...
-
-    @property
-    def channel_binding(self) -> bytes: ...
-
-    @property
     def peer_max_frame(self) -> int: ...
 
     @property
@@ -76,8 +70,6 @@ class HostOps:
     Session back-reference `Host` exists to prevent.
     """
 
-    peer_id: str
-    channel_binding: bytes
     tag: str
     stop_event: asyncio.Event
 
@@ -150,14 +142,6 @@ class Host:
         self._ops = ops
 
     @property
-    def peer_id(self) -> str:
-        return self._ops.peer_id
-
-    @property
-    def channel_binding(self) -> bytes:
-        return self._ops.channel_binding
-
-    @property
     def peer_max_frame(self) -> int:
         return self._ops.peer_max_frame()
 
@@ -220,8 +204,6 @@ class Host:
 def setup_port(session: Session, tls: TlsConnection) -> Host:
     return Host(
         HostOps(
-            peer_id=tls.peer_id,
-            channel_binding=tls.channel_binding,
             tag=session._tag,
             stop_event=session._stop_ev,
             peer_max_frame=lambda: session._peer_max_frame,

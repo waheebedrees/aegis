@@ -37,6 +37,7 @@ class ChannelConfig:
     max_fragments: int = DEFAULT_MAX_FRAGMENTS
     max_chunk_bytes: int = 60 * 1024
     terminal_fin_timeout: float = 5.0
+    max_consecutive_control: int = 64
 
     registry: HeaderRegistry = MESSAGE_REGISTRY
     max_header_bytes: int = MAX_HDR_BYTES

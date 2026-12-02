@@ -22,7 +22,7 @@ from types import MappingProxyType
 
 from libs.proto.channel.headers import APP_TAG_MIN, HeaderRegistry, HeaderSpec, HeaderScope as Scope
 from libs.proto.channel.tlv import TLVEntry
-from libs.proto.errors import ProtocolError, Status, malformed
+from libs.proto.errors import ProtocolError, Status, malformed, status_from_wire
 
 __all__ = [
     "APP_TAG_MIN",
@@ -96,6 +96,7 @@ class HeaderTag(IntEnum):
     CREDENTIAL_POP = 0x000C  # opaque 1..1024, critical, CONTROL
     CONTROL_SEQ = 0x000D  # u64 (>= 1), critical, CONTROL
     DRAIN = 0x000E  # printable ASCII 0..256, critical, CONTROL
+    NOT_EXECUTED = 0x000F  # 0 bytes, ERROR only
 
 
 _RESERVED_HEADER_TAGS = frozenset(
@@ -299,6 +300,14 @@ MESSAGE_REGISTRY = HeaderRegistry(
             contexts=frozenset((int(MsgType.CONTROL),)),
             validate=_validate_printable_ascii(0, MAX_ERROR_MSG_LEN),
             name="DRAIN",
+        ),
+        HeaderSpec(
+            HeaderTag.NOT_EXECUTED,
+            0,
+            0,
+            scope=Scope.TRAILER,
+            contexts=frozenset((int(MsgType.ERROR),)),
+            name="NOT_EXECUTED",
         ),
     )
 )
@@ -528,6 +537,7 @@ def make_end_headers(
     *,
     detail: bytes = b"",
     retry_after_ms: int = 0,
+    not_executed: bool = False,
     trailers: Mapping[int, bytes] | None = None,
 ) -> tuple[TLVEntry, ...]:
     fields: list[TLVEntry] = []
@@ -540,10 +550,10 @@ def make_end_headers(
     raw_status = int(status)
     if not Status.valid(raw_status):
         raise ProtocolError(Status.INVALID_ARGUMENT, "invalid status")
-    if status is Status.OK and (detail or retry_after_ms):
+    if status is Status.OK and (detail or retry_after_ms or not_executed):
         raise ProtocolError(
             Status.INVALID_ARGUMENT,
-            "Status.OK cannot carry detail or retry_after_ms",
+            "Status.OK cannot carry detail, retry_after_ms, or NOT_EXECUTED",
         )
     if trailers:
         for tag, value in trailers.items():
@@ -568,6 +578,8 @@ def make_end_headers(
         fields.append(TLVEntry(int(HeaderTag.RETRY_AFTER_MS), _U32.pack(retry_after_ms)))
     if detail:
         fields.append(TLVEntry(int(HeaderTag.DETAIL), detail))
+    if not_executed:
+        fields.append(TLVEntry(int(HeaderTag.NOT_EXECUTED), b""))
     return tuple(sorted(fields, key=lambda e: int(e.tag)))
 
 
@@ -738,6 +750,8 @@ class Terminal:
     message: str = ""
     retry_after_ms: int = 0
     detail: bytes = b""
+    not_executed: bool = False
+    raw_status: int | None = None
     trailers: Mapping[int, bytes] = field(default_factory=dict)
 
     @classmethod
@@ -767,9 +781,7 @@ class Terminal:
         if len(status_entry.value) != 2 or not status_entry.critical:
             raise _bad(inbound, "STATUS must be 2-byte critical header")
         value = _U16.unpack(status_entry.value)[0]
-        if not Status.valid(value):
-            raise _bad(inbound, f"invalid status {value}")
-        status = Status(value)
+        status, raw_status = status_from_wire(value)
         if is_error and status is Status.OK:
             raise _bad(inbound, "ERROR cannot carry Status.OK")
 
@@ -803,11 +815,21 @@ class Terminal:
                 raise _bad(inbound, "DETAIL length out of bounds")
             detail = detail_entry.value
 
+        not_exec_entry = by_tag.get(int(HeaderTag.NOT_EXECUTED))
+        not_executed = False
+        if not_exec_entry is not None:
+            if not is_error:
+                raise _bad(inbound, "NOT_EXECUTED requires ERROR")
+            if not_exec_entry.value:
+                raise _bad(inbound, "NOT_EXECUTED must be 0 bytes")
+            not_executed = True
+
         core_tags = {
             int(HeaderTag.STATUS),
             int(HeaderTag.MESSAGE),
             int(HeaderTag.RETRY_AFTER_MS),
             int(HeaderTag.DETAIL),
+            int(HeaderTag.NOT_EXECUTED),
         }
         trailers: dict[int, bytes] = {}
         for tag, entry in by_tag.items():
@@ -822,5 +844,7 @@ class Terminal:
             message=message,
             retry_after_ms=retry,
             detail=detail,
+            not_executed=not_executed,
+            raw_status=raw_status,
             trailers=MappingProxyType(trailers),
         )

@@ -656,6 +656,7 @@ class Session:
             if scope.expired():
                 raise StreamError("OPEN_TIMEOUT", "deadline") from None
             raise
+
     def _grant_window(self, stream: Stream, credits: int) -> None:
         if not stream.is_reset and not self._stop_ev.is_set() and self._ctl is not None:
             self._ctl.enqueue_credit(stream._stream_id, credits)

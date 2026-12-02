@@ -27,9 +27,7 @@ class NodeControl(Protocol):
 
     def drain(self, reason: str = "") -> None: ...
     def resume(self) -> None: ...
-    async def shutdown(
-        self, reason: str = "", *, grace: float = 5.0
-    ) -> None: ...
+    async def shutdown(self, reason: str = "", *, grace: float = 5.0) -> None: ...
 
 
 @service("aegis.control/v1")
@@ -47,9 +45,7 @@ class ControlService:
         self._node = node
         self._reload_callback: Any | None = None
 
-    def set_reload_callback(
-        self, callback: Any
-    ) -> None:
+    def set_reload_callback(self, callback: Any) -> None:
         """Register an application-specific reload handler."""
         self._reload_callback = callback
 

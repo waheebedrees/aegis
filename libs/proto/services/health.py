@@ -47,9 +47,7 @@ class HealthService:
 
     # ── Control plane (not RPC, called by the node owner) ───────────
 
-    def set_status(
-        self, service_key: str, status: HealthStatus
-    ) -> None:
+    def set_status(self, service_key: str, status: HealthStatus) -> None:
         """Set the health status of *service_key* and notify watchers."""
         self._statuses[service_key] = status
         for q in self._watchers:
@@ -85,9 +83,7 @@ class HealthService:
         await call.send({"status": status.value, "service": key})
 
         # Then stream changes.
-        q: asyncio.Queue[tuple[str, HealthStatus]] = asyncio.Queue(
-            maxsize=64
-        )
+        q: asyncio.Queue[tuple[str, HealthStatus]] = asyncio.Queue(maxsize=64)
         self._watchers.append(q)
         try:
             while True:

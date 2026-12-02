@@ -348,11 +348,7 @@ async def test_recv_after_clean_end_keeps_returning_none():
     assert await client.recv(timeout=1) is EOF
 
 
-@pytest.mark.xfail(
-    reason="BUG: RemoteError is not stored in _terminal_error, so the second "
-    "recv_message() silently returns None instead of re-raising.",
-    strict=False,
-)
+
 async def test_remote_error_is_sticky():
     client, _cs, peer = await channel_vs_raw(Mode.BIDI, config=SMALL)
     peer.inject(error_frame(Status.INTERNAL, "boom"))
@@ -525,7 +521,7 @@ async def test_role_validation():
 
 async def test_open_channel_classmethod_maps_stream_errors():
     class BoomSession:
-        async def open_stream(self, kind, payload, *, token=b"", pop=b""):
+        async def open_stream(self, kind, payload, *, token=b"", pop=b"", timeout):
             raise stream_error(Status.UNAVAILABLE, "no route")
 
     with pytest.raises(ChannelError) as ei:
@@ -537,7 +533,7 @@ async def test_open_channel_classmethod_sets_deadline_from_hello():
     cs, _ss = memory_stream_pair()
 
     class S:
-        async def open_stream(self, kind, payload, *, token=b"", pop=b""):
+        async def open_stream(self, kind, payload, *, token=b"", pop=b"", timeout=None):
             assert payload  # hello was encoded
             return cs
 

@@ -410,7 +410,7 @@ class ProtocolError(ChannelError):
 class RemoteError(ChannelError):
     """Peer terminated the operation with a non-OK status."""
 
-    __slots__ = ("error_detail", "retry_after_ms")
+    __slots__ = ("error_detail", "not_executed", "raw_status", "retry_after_ms")
 
     def __init__(
         self,
@@ -420,10 +420,14 @@ class RemoteError(ChannelError):
         *,
         retry_after_ms: int = 0,
         error_detail: bytes = b"",
+        not_executed: bool = False,
+        raw_status: int | None = None,
     ) -> None:
         super().__init__(status, detail, code=code)
         self.retry_after_ms = retry_after_ms
         self.error_detail = error_detail
+        self.not_executed = bool(not_executed)
+        self.raw_status = int(self.status) if raw_status is None else int(raw_status)
 
 
 def close_reason(err: AegisError) -> str:
