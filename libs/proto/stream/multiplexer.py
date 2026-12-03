@@ -16,7 +16,7 @@ from libs.proto.errors import (
     TransportError,
 )
 from libs.proto.stream.stream import SessionHost, Stream
-from libs.proto.stream.config import ChannelInfo, MAX_STALE_BYTES, RETIRED_RING_FACTOR
+from libs.proto.stream.config import ChannelContext, MAX_STALE_BYTES, RETIRED_RING_FACTOR
 from libs.transport.frame import (
     MAX_STREAM_ID,
     Frame,
@@ -65,7 +65,7 @@ class StreamMultiplexer:
         is_client: bool,
         max_streams: int,
         local_window: int,
-        channel: ChannelInfo,
+        channel: ChannelContext,
     ) -> None:
 
         self._host = host
@@ -105,7 +105,7 @@ class StreamMultiplexer:
         return self._channel.peer_id
 
     @property
-    def channel(self) -> ChannelInfo:
+    def channel(self) -> ChannelContext:
         return self._channel
 
     def allocate(

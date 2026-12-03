@@ -29,7 +29,7 @@ from libs.proto.errors import (
 )
 
 from libs.proto.stream.port import SessionHost
-from libs.proto.stream.config import ChannelInfo, MAC_LEN
+from libs.proto.stream.config import ChannelContext, MAC_LEN
 
 from libs.transport.frame import (
     FIXED_OVERHEAD,
@@ -98,7 +98,7 @@ class Stream:
     def __init__(
         self,
         host: SessionHost,
-        channel: ChannelInfo,
+        channel: ChannelContext,
         stream_id: int,
         *,
         kind: str,
@@ -149,7 +149,7 @@ class Stream:
         return self._opened_at
 
     @property
-    def channel(self) -> ChannelInfo:
+    def channel(self) -> ChannelContext:
         return self._channel
 
     @property

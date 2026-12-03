@@ -153,7 +153,7 @@ class TransportConfig:
 
 
 @dataclass(frozen=True, slots=True)
-class ChannelInfo:
+class ChannelContext:
     """Verified identity & binding properties exposed to streams and agent layers."""
 
     peer_id: str

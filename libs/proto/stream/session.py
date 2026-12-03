@@ -82,7 +82,7 @@ from libs.proto.stream.config import (
     SHUTDOWN_GRACE,
     HELLO,
     TransportConfig,
-    ChannelInfo,
+    ChannelContext,
     SessionState,
 )
 
@@ -356,6 +356,9 @@ class ControlPlane:
             self._abort_transport(TransportError("PING_CRASH", notify=False))
 
 
+
+
+
 class Session:
     __slots__ = (
         "_channel",
@@ -415,8 +418,7 @@ class Session:
         for t, h in (handlers or {}).items():
             self.register_handler(t, h)
         self._on_data = on_data
-
-        self._channel = ChannelInfo(
+        self._channel = ChannelContext(
             peer_id=tls.peer_id,
             alpn=tls.alpn,
             tls_version=tls.tls_version,
@@ -454,6 +456,10 @@ class Session:
     def stopping(self):
         return self._stopping
 
+    @property
+    def is_client(self):
+        return self._channel.is_client
+    
     @property
     def peer_id(self) -> str:
         return self._channel.peer_id
