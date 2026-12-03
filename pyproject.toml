@@ -95,5 +95,7 @@ asyncio_default_fixture_loop_scope = "function"
 markers = [
     "integration: requires real sockets + PKI material",
     "slow: wall-clock sensitive",
+    "spec: maps a test to a spec section (informational)"
+
 ]
 filterwarnings = ["error::RuntimeWarning"]   # catches un-awaited coroutines in teardown

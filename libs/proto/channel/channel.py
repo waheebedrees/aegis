@@ -65,69 +65,19 @@ from libs.proto.errors import (
     to_channel_error,
 )
 from libs.proto.stream.session import Session
+from libs.proto.channel._common import  (
+    ByteStream,
+    ChannelPolicy,
+    ChannelCredentials,
+    ControlHandler,
+    CredentialFactory,
+    CredentialAuthenticator, 
+    extract_credentials, 
+    EOF,
+    _EOF,
+    validate_timeout,
 
-
-# ──────────────────────────────────────────────────────────────────────────
-# Sentinels, validation, helpers
-# ──────────────────────────────────────────────────────────────────────────
-@dataclass(frozen=True, slots=True)
-class ChannelCredentials:
-    peer_id: str
-    channel_binding: bytes = b""
-    token: bytes = b""
-    pop: bytes = b""
-    seq: int = 0
-    claims: Any = None
-
-
-CredentialAuthenticator = Callable[
-    [ChannelCredentials, ChannelHello],
-    Any | Awaitable[Any],
-]
-ControlHandler = Callable[[ControlFrame], None | Awaitable[None]]
-CredentialFactory = Callable[
-    [bytes, str, bytes],
-    tuple[bytes, bytes] | Awaitable[tuple[bytes, bytes]],
-]
-
-
-def extract_credentials(stream: Any, *, claims: Any = None) -> ChannelCredentials:
-    peer_id = getattr(stream, "peer_id", None)
-    if peer_id is None and hasattr(stream, "channel"):
-        peer_id = stream.channel.peer_id
-    return ChannelCredentials(
-        peer_id=peer_id or "",
-        channel_binding=getattr(stream, "channel_binding", b""),
-        token=getattr(stream, "open_token", b""),
-        pop=getattr(stream, "open_pop", b""),
-        seq=0,
-        claims=claims,
-    )
-
-
-class _EOF:
-    __slots__ = ()
-
-    def __repr__(self) -> str:
-        return "EOF"
-
-
-EOF: Final[Any] = _EOF()
-
-
-def _validate_timeout(timeout: float | None) -> None:
-    if timeout is None:
-        return
-    if (
-        isinstance(timeout, bool)
-        or not isinstance(timeout, (int, float))
-        or not math.isfinite(timeout)
-        or timeout < 0
-    ):
-        raise ProtocolError(
-            Status.INVALID_ARGUMENT,
-            "timeout must be a finite non-negative number or None",
-        )
+)
 
 
 def _is_timeout_exc(exc: BaseException) -> bool:
@@ -161,35 +111,6 @@ class _TimeoutOwner(enum.Enum):
 # Transport & extension ports
 # ──────────────────────────────────────────────────────────────────────────
 
-
-class _Peer(Protocol):
-    @property
-    def peer_id(self) -> str: ...
-
-
-@runtime_checkable
-class ByteStream(Protocol):
-    """The part of Stream required by Channel."""
-
-    @property
-    def channel(self) -> _Peer: ...
-    @property
-    def kind(self) -> str: ...
-    @property
-    def open_payload(self) -> bytes: ...
-
-    async def send(
-        self, data: bytes, *, fin: bool = False, timeout: float | None = None
-    ) -> None: ...
-
-    async def recv(self, *, timeout: float | None = None) -> bytes | None: ...
-
-    def cancel(self, reason: str = "cancelled") -> None: ...
-
-
-class ChannelPolicy(Protocol):
-    def check_send(self, payload: bytes, headers: tuple[TLVEntry, ...]) -> None: ...
-    def check_inbound(self, envelope: Envelope) -> None: ...
 
 
 class _OpenPolicy:
@@ -1136,7 +1057,7 @@ class Channel:
         self._wake_credit_waiters()
 
     async def grant_credit(self, credits: int, *, timeout: float | None = None) -> None:
-        _validate_timeout(timeout)
+        validate_timeout(timeout)
         self._check_terminate()
         caller_dl = None if timeout is None else time.monotonic() + timeout
         async with self._locked(self._write_lock, caller_dl):
@@ -1162,7 +1083,7 @@ class Channel:
         end: bool = False,
         timeout: float | None = None,
     ) -> None:
-        _validate_timeout(timeout)
+        validate_timeout(timeout)
         self._check_terminate()
         caller_dl = None if timeout is None else time.monotonic() + timeout
 
@@ -1216,7 +1137,7 @@ class Channel:
         trailers: dict[int, bytes] | None = None,
         timeout: float | None = None,
     ) -> None:
-        _validate_timeout(timeout)
+        validate_timeout(timeout)
         self._check_terminate()
         if self._send_side.closed:
             return
@@ -1250,7 +1171,7 @@ class Channel:
     ) -> None:
         if status is Status.OK:
             raise ProtocolError(Status.INVALID_ARGUMENT, "fail requires non-OK status")
-        _validate_timeout(timeout)
+        validate_timeout(timeout)
         if self._send_side.status is not SendState.OPEN:
             return
         caller_dl = None if timeout is None else time.monotonic() + timeout
@@ -1281,7 +1202,7 @@ class Channel:
         Do not put CONTROL_SEQ / credentials in `headers` here; use
         refresh_credentials(), which allocates the sequence under the lock.
         """
-        _validate_timeout(timeout)
+        validate_timeout(timeout)
         self._check_terminate()
         caller_dl = None if timeout is None else time.monotonic() + timeout
         async with self._locked(self._write_lock, caller_dl):
@@ -1296,7 +1217,7 @@ class Channel:
             raise ProtocolError(Status.INVALID_ARGUMENT, "token must be non-empty bytes")
         if type(pop) is not bytes:
             raise ProtocolError(Status.INVALID_ARGUMENT, "pop must be bytes")
-        _validate_timeout(timeout)
+        validate_timeout(timeout)
         self._check_terminate()
         caller_dl = None if timeout is None else time.monotonic() + timeout
         async with self._locked(self._write_lock, caller_dl):
@@ -1315,14 +1236,14 @@ class Channel:
 
     # ── Public async API: receive side ───────────────────────────────────
 
-    async def recv(self, *, timeout: float | None = None) -> bytes:
+    async def recv(self, *, timeout: float | None = None) -> bytes|_EOF:
         msg = await self.recv_message(timeout=timeout)
         if msg is None:
             return EOF
         return msg.data
 
     async def recv_message(self, *, timeout: float | None = None) -> Message | None:
-        _validate_timeout(timeout)
+        validate_timeout(timeout)
         self._check_terminate()
         if self._recv_side.status is RecvState.ENDED:
             return None
@@ -1347,7 +1268,7 @@ class Channel:
                     )
                 except ProtocolError as exc:
                     self._abort(exc)
-
+            
                 if isinstance(event, MessageReady):
                     return event.message
                 if isinstance(event, AwaitingFin):

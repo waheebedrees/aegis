@@ -3,6 +3,15 @@
 Public API:
     from libs.proto import Channel, ChannelHello, Mode, Status, ProtocolError
 """
+from libs.proto.channel._common import  (
+    ChannelCredentials,
+    ControlHandler,
+    CredentialFactory,
+    CredentialAuthenticator, 
+    extract_credentials, 
+    EOF,
+    validate_timeout,
+)
 
 from libs.proto.channel.envelope import (
     MAX_ENVELOPE_BYTES,
@@ -42,11 +51,11 @@ from libs.proto.channel.tlv import (
     make_tlv,
 )
 
+
 from libs.proto.channel.channel import (
     ByteStream,
     Channel,
     accept_channel,
-    EOF,
     open_channel,
 )
 from libs.proto.channel.config import ChannelConfig
@@ -94,4 +103,10 @@ __all__ = [
     "EOF",
     "Limits",
     "limits_for",
+    "ChannelCredentials",
+    "ControlHandler",
+    "CredentialFactory",
+    "CredentialAuthenticator", 
+    "extract_credentials", 
+    "validate_timeout"
 ]
