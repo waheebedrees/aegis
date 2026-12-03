@@ -28,6 +28,10 @@ from libs.proto.channel.envelope import (
 from libs.proto.channel.hello import ChannelHello, Mode
 from libs.proto.errors import ChannelError, Status, StreamError, to_channel_error
 
+FRAG = ChannelConfig(
+    max_chunk_bytes=128, max_fragments=8192, max_message_bytes=1 << 20, terminal_fin_timeout=0.2
+)
+
 
 def stream_error(status: Status, detail: str) -> Exception:
     err = StreamError(detail)
@@ -39,7 +43,6 @@ def stream_error(status: Status, detail: str) -> Exception:
 
 
 DATA, FIN, RESET = "data", "fin", "reset"
-
 
 class MemoryStream:
     """Queue-backed stand-in for libs.proto.stream.stream.Stream."""
@@ -65,7 +68,7 @@ class MemoryStream:
         self.cancels: list[str] = []
 
         # fault injection
-        self.send_gate: asyncio.Event | None = None  # block sends until set
+        self.send_gate: asyncio.Event | None = None   # block sends until set
         self.recv_gate: asyncio.Event | None = None
         self.fail_send: Exception | None = None
 
@@ -98,7 +101,8 @@ class MemoryStream:
         if self.recv_gate is not None:
             await self.recv_gate.wait()
         try:
-            kind, value = await asyncio.wait_for(self._inbox.get(), timeout)
+            async with asyncio.timeout(timeout):
+                kind, value = await self._inbox.get()
         except asyncio.TimeoutError:
             raise stream_error(Status.DEADLINE_EXCEEDED, "recv timeout") from None
         if kind == RESET:
@@ -115,12 +119,7 @@ class MemoryStream:
             self._reset = reason
             self._outbox.put_nowait((RESET, reason))
 
-    def frames(self) -> list[bytes]:
-        return [d for d, _fin, _t in self.sent]
-
-    @property
-    def fin_sent(self) -> bool:
-        return self._sent_fin
+    # ---- adversarial peer helpers -------------------------------------
 
     def inject(self, raw: bytes) -> None:
         self._outbox.put_nowait((DATA, raw))
@@ -130,6 +129,15 @@ class MemoryStream:
 
     def inject_reset(self, reason: str = "peer_reset") -> None:
         self._outbox.put_nowait((RESET, reason))
+        
+    def frames(self) -> list[bytes]:
+        return [d for d, _fin, _t in self.sent]
+
+    @property
+    def fin_sent(self) -> bool:
+        return self._sent_fin
+
+
 
 
 def memory_stream_pair(*, open_payload: bytes = b"", kind: str = "test"):
@@ -138,6 +146,7 @@ def memory_stream_pair(*, open_payload: bytes = b"", kind: str = "test"):
     a = MemoryStream(b2a, a2b, kind=kind, open_payload=open_payload, peer_id="node-b")
     b = MemoryStream(a2b, b2a, kind=kind, open_payload=open_payload, peer_id="node-a")
     return a, b
+
 
 
 def make_hello(mode: Mode, **kw: Any) -> ChannelHello:

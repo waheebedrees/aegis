@@ -3,12 +3,13 @@
 Public API:
     from libs.proto import Channel, ChannelHello, Mode, Status, ProtocolError
 """
-from libs.proto.channel._common import  (
+
+from libs.proto.channel._common import (
     ChannelCredentials,
     ControlHandler,
     CredentialFactory,
-    CredentialAuthenticator, 
-    extract_credentials, 
+    CredentialAuthenticator,
+    extract_credentials,
     EOF,
     validate_timeout,
 )
@@ -106,7 +107,7 @@ __all__ = [
     "ChannelCredentials",
     "ControlHandler",
     "CredentialFactory",
-    "CredentialAuthenticator", 
-    "extract_credentials", 
-    "validate_timeout"
+    "CredentialAuthenticator",
+    "extract_credentials",
+    "validate_timeout",
 ]

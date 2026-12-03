@@ -1,14 +1,14 @@
 # Aegis Mesh Protocol — Layers 5–7 Specification
 
-**Status:** Draft v1.1 
+**Status:** Draft v1.2 (L5 M1 + M1b complete; L6 M2a+ next)  
 **Scope:** Channel layer (L5), RPC runtime (L6), and application contract model (L7)  
 **Related Specifications:**  
 - [transport.md](./transport.md) — L4 multiplexed stream transport, byte flow control, and SPIFFE mTLS  
-- [proto.md](./proto.md) — Current M1 `libs/proto` implementation reference  
+- [proto.md](./proto.md) — Current `libs/proto` implementation reference  
 - [capchain.md](./capchain.md) — Capability-chain authorization and proof-of-possession primitives  
 
 > The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHALL**, **SHALL NOT**, **SHOULD**, **SHOULD NOT**, **RECOMMENDED**, **MAY**, and **OPTIONAL** in this document are to be interpreted as described in RFC 2119.  
-> Sections marked **[Δ code]** describe normative behavior that differs from the current M1 implementation and require code changes.
+> Sections marked **[Δ code]** describe normative behavior not yet implemented in code (all remaining items belong to L6).
 
 ---
 
@@ -23,8 +23,8 @@
 - [6. Status Codes & Error Mapping](#6-status-codes--error-mapping)
 - [7. Content Negotiation](#7-content-negotiation)
 - [8. Schemas & Payload Validation](#8-schemas--payload-validation)
-- [9. Message Credit (BIDI) — Milestone M1b](#9-message-credit-bidi--milestone-m1b)
-- [10. Control Frames — Milestone M1b](#10-control-frames--milestone-m1b)
+- [9. Message Credit (BIDI)](#9-message-credit-bidi)
+- [10. Control Frames](#10-control-frames)
 - [11. Idempotency](#11-idempotency)
 - [12. Retries & NOT_EXECUTED](#12-retries--not_executed)
 - [13. Deadlines, Cancellation & Context Propagation](#13-deadlines-cancellation--context-propagation)
@@ -74,22 +74,32 @@ Services are declared as explicit, pure-data **contracts** specifying kinds, met
 ### 1.1 Layering Invariants
 
 1. **L5 operates exclusively on bytes.** L5 **MUST NOT** depend on codecs, schemas, or service contracts.
-2. **L6 MUST NOT bypass L5 mode enforcement.** The typed call layer **MUST** only expose operations permitted by L5 for the active mode and role.
-3. **L7 MUST NOT depend directly on L4 or L5 types.** Application code interacts solely through contracts and typed calls.
+2. **L5 separates pure protocol state from async I/O.** `ChannelProtocol` is a sans-I/O state machine (no `asyncio`, locks, timers, or transport calls); `Channel` is the single-event-loop async adapter binding it to a `ByteStream`.
+3. **L6 MUST NOT bypass L5 mode enforcement.** The typed call layer **MUST** only expose operations permitted by L5 for the active mode and role.
+4. **L7 MUST NOT depend directly on L4 or L5 types.** Application code interacts solely through contracts and typed calls.
 
 ### 1.2 Component Boundaries
 
 The following responsibilities are distinct. An implementation may surface them behind a unified facade, but **MUST NOT** conflate their semantics:
 
-| Component | Mapping | Layer / Role |
+| Component | Mapping / Role | Layer / Scope |
 |---|---|---|
 | `ContractRegistry` | `kind → ServiceSpec` | L6 (shared) |
 | `HandlerTable` | `(kind, method) → bound handler` | L6 (server only) |
 | `CodecRegistry` | `content_type → Codec` | L6 (shared) |
 | `SchemaRegistry` | `schema_id → validator / adapter` | L6 (shared) |
 | `HeaderRegistry` | `tag → HeaderSpec` (separate `HELLO` and `MESSAGE` registries) | L5 (shared) |
+| `ChannelProtocol` | Pure sans-I/O state machine emitting `ProtocolEvent`s | L5 (shared) |
+| `Channel` | Async `ByteStream` adapter (locks, deadlines, credit wait, teardown) | L5 (shared) |
+| `ChannelPolicy` | Pluggable inbound envelope / outbound payload policy hook | L5 (shared) |
 | `Resolver` | `(target, kind) → [Endpoint]` | L6 (client only) |
 | `SessionPool` | `Endpoint → Session lease` | L6 (client only) |
+
+### 1.3 L5 Concurrency & Reader Model
+
+1. A `Channel` is safe for concurrent `asyncio` tasks on the **same event loop**; it is **not** thread-safe.
+2. Outbound writes (all fragments of a message, control frames, credit grants, and terminal envelopes) are serialized by a write lock; inbound reads and reassembly are serialized by an independent receive lock.
+3. **No background reader:** `Channel` does **not** spawn an internal read loop. Inbound `DATA`, `CREDIT`, `CONTROL`, `END`, and `ERROR` frames are processed strictly when callers invoke `recv_message()` / `recv()`. (In credit-controlled `BIDI` channels, see [§9](#9-message-credit-bidi) item 10.)
 
 ---
 
@@ -123,7 +133,7 @@ The following responsibilities are distinct. An implementation may surface them 
 
 ### 3.1 Mode and Role Matrix
 
-Every side sends **exactly one terminal envelope** (`END` or `ERROR`), followed immediately by transport `FIN`. Mode limits constrain only the count of `DATA` messages.
+Every side sends **exactly one terminal envelope** (`END` or `ERROR`), followed immediately by transport `FIN`. Mode limits constrain only the count of **complete logical `DATA` messages** (not individual fragments and not terminals).
 
 | Mode | Initiator `DATA` | Acceptor `DATA` | Semantics |
 |---|---|---|---|
@@ -133,26 +143,42 @@ Every side sends **exactly one terminal envelope** (`END` or `ERROR`), followed 
 | `BIDI` | 0..N | 0..N | Independent bidirectional streams (agent dialogue, tool loop) |
 | `DATAGRAM` | 0..N | **0** | Reliable, ordered one-way stream (not an unreliable datagram) |
 
-### 3.2 Terminal Legality Rules
+**Quota Enforcement & Asymmetry:**
+- **Local caller violation** (calling `send()` after spending the send quota, or in a 0-send role such as `DATAGRAM` acceptor): rejected locally **before** any wire I/O with `ProtocolError(FAILED_PRECONDITION)`. The error is **recoverable**; the channel remains open.
+- **Inbound peer violation** (receiving a `DATA` envelope beyond the role's receive limit, including any `DATA` received by a `DATAGRAM` initiator): checked on the **first fragment** before buffering and rejected as `MALFORMED`, **hard-resetting** the channel without sending a terminal envelope.
 
-1. `END(OK)` is legal only when the sender's transmitted `DATA` count satisfies its mode limit:
-   - `UNARY` (both sides), `CLIENT_STREAM` (acceptor), `SERVER_STREAM` (initiator): exactly 1 `DATA` message.
-   - `DATAGRAM` (acceptor): exactly 0 `DATA` messages.
-2. `ERROR(status != OK)` is legal **at any time**, including before any `DATA` is sent.
-3. **Response Completion Rule [Δ code]:** In `UNARY`, `CLIENT_STREAM`, and `DATAGRAM`, the acceptor **MUST NOT** send `END(OK)` before receiving the initiator's `END(OK)`. The acceptor **MAY** send `ERROR` earlier. Enforced by the L6 runtime.
-4. In `SERVER_STREAM` and `BIDI`, the acceptor **MAY** send its terminal before the initiator finishes. The initiator **MAY** continue sending within mode limits until it sends its own terminal.
+### 3.2 Half-Close & Terminal Legality Rules
 
-### 3.3 Receiving `ERROR` **[Δ code]**
+Send and receive halves close independently (`SendState`: `OPEN → ENDED | FAILED`; `RecvState`: `OPEN ↔ MID_MESSAGE → AWAIT_FIN → ENDED | FAILED`):
 
-Receiving an `ERROR` envelope transitions the channel to a terminally failed state (terminal errors are sticky). The receiving side:
+1. `END(OK)` is legal only when the transmitted `DATA` count satisfies the side's fixed mode limit (`limit is not None`):
+   - `UNARY` (both sides), `CLIENT_STREAM` (acceptor), `SERVER_STREAM` (initiator): exactly `1` `DATA` message.
+   - `DATAGRAM` (acceptor): exactly `0` `DATA` messages.
+   - Attempting local `end(OK)` with `count != limit` raises `ProtocolError(FAILED_PRECONDITION)` locally without closing the channel. Receiving peer `END(OK)` with `count != limit` is `MALFORMED` (hard reset).
+2. `ERROR(status != OK)` is legal **at any time**, including before any `DATA` is sent. `fail(Status.OK)` is rejected with `INVALID_ARGUMENT`.
+3. `end()` is idempotent once the local send half is closed (re-raising any sticky terminal channel error). `fail()` returns silently if the local send half is already closed or failed, so it is safe inside cleanup paths.
+4. `send(payload, end=True)` transmits all fragments followed by `END(OK)` + `FIN` under a single write-lock acquisition, validating the projected message count before writing.
+5. **Post-Terminal FIN Requirement:** Every terminal envelope (`END` or `ERROR`) **MUST** be followed immediately by transport `FIN` within `terminal_fin_timeout`. Any frame arriving in `AWAIT_FIN` is `MALFORMED` (hard reset). Missing `FIN` after `terminal_fin_timeout` aborts the channel with `DEADLINE_EXCEEDED` (hard reset). Transport `FIN` arriving without a preceding terminal envelope is `MALFORMED` (hard reset).
+6. **Half-Close Independence:** Receiving peer `END(OK)` + `FIN` closes only the local receive half (`recv_message()` returns `None` idempotently; `recv()` returns `EOF`); the local send half stays open.
+7. **Response Completion Rule [Δ code]:** In `UNARY`, `CLIENT_STREAM`, and `DATAGRAM`, the acceptor **MUST NOT** send `END(OK)` before receiving the initiator's `END(OK)`. The acceptor **MAY** send `ERROR` earlier. Enforced by the L6 runtime.
+8. In `SERVER_STREAM` and `BIDI`, the acceptor **MAY** send its terminal before the initiator finishes. The initiator **MAY** continue sending within mode limits until it sends its own terminal.
 
-- **MUST** stop sending `DATA` immediately, and
-- if its sending half is still open, **MUST** close it by sending `ERROR(CANCELLED)` followed by `FIN`, or by resetting the L4 stream.
+### 3.3 Receiving `ERROR` and Hostile Input
+
+1. **Peer `ERROR`:**
+   - Upon decoding an `ERROR` envelope (before `FIN`), the local send side is immediately **halted**: subsequent `DATA`, `CONTROL`, `CREDIT`, and `END(OK)` calls fail with `FAILED_PRECONDITION`. Only an `ERROR` terminal may follow.
+   - Upon receiving the accompanying transport `FIN`, the channel records a sticky `RemoteError` and raises it from `recv_message()`.
+   - If the local send half is still `OPEN` **and** no multi-fragment `DATA` message is partly on the wire ([§5.6](#56-fragmentation--reassembly)), L5 initiates an asynchronous graceful close sending `ERROR(CANCELLED)` (with fixed message `"cancelled"`, never echoing local/peer detail) + `FIN`. Otherwise (e.g. mid-fragment send or timer expiry), L5 hard-resets the L4 stream.
+2. **Hostile / Malformed Inbound Input:**
+   - Any protocol violation (`MALFORMED`, control-plane flood, or unexpected inbound processing failure) **MUST** hard-reset the L4 stream immediately **without** emitting any terminal envelope.
+3. **Sticky Terminal Errors:**
+   - The first terminal error wins and is stored permanently; every subsequent operation re-raises it.
 
 ### 3.4 `DATAGRAM` Lifecycle
 
 - The initiator sends `0..N` `DATA` messages followed by `END(OK)`.
-- The acceptor never sends `DATA`. After consuming the initiator's terminal, it sends `END(OK)` (or `ERROR` at any time to reject the stream).
+- The initiator's receive half remains `OPEN` (terminal-only) despite `recv_limit == 0`: it accepts no `DATA` (hostile `DATA` → `MALFORMED`) and waits only to consume the acceptor's terminal + `FIN`.
+- The acceptor never sends `DATA` (`send_limit == 0`). After consuming the initiator's terminal, it sends `END(OK)` (legal at `0/0` sends) or `ERROR` at any time to reject the stream.
 - *"Fire-and-forget"* means the caller does not wait for a reply payload. The runtime **SHOULD** still read the acceptor's terminal, bounded by `terminal_fin_timeout`, for clean closure. If the caller explicitly opts out of waiting (`wait=False`), the runtime **MAY** reset the stream after sending `END(OK)`, in which case delivery is not confirmed.
 
 ---
@@ -167,15 +193,15 @@ Receiving an `ERROR` envelope transitions the channel to a terminally failed sta
 |---|---|---|---|---|---|
 | `0x0001` | `MODE` | `u8` | Yes | Yes | One of `Mode` ([§3.1](#31-mode-and-role-matrix)) |
 | `0x0002` | `CONTENT_TYPE` | ASCII 1..64 | Yes | Yes | Channel codec ([§7](#7-content-negotiation)) |
-| `0x0003` | `METHOD` | ASCII 1..128 | Yes | **Yes (all modes)** | **[Δ code]** Currently optional for `DATAGRAM` |
+| `0x0003` | `METHOD` | ASCII 1..128 | Yes | **Yes (all modes)** | Required for every mode, including `DATAGRAM` |
 | `0x0004` | `DEADLINE_MS` | `u32` | No | No | Relative deadline; `0` or absent = none |
 | `0x0005` | `CORRELATION_ID` | 16 bytes | No | No | Cross-hop correlation identifier |
 | `0x0006` | `TRACE_PARENT` | ASCII 1..64 | No | No | W3C `traceparent` |
 | `0x0007` | `IDEMPOTENCY_KEY` | 1..32 bytes | No | No | Required for `KEYED` methods ([§11](#11-idempotency)) |
-| `0x0008` | `ACCEPT_TYPES` | ASCII CSV 1..256 | No | No | Advisory only ([§7](#7-content-negotiation)) |
+| `0x0008` | `ACCEPT_TYPES` | ASCII CSV 1..256 | No | No | Advisory only ([§7](#7-content-negotiation)); items must not contain `,` |
 | `0x0009` | `SCHEMA_ID` | ASCII 1..128 | No | No | Default request schema ([§8](#8-schemas--payload-validation)) |
 | `0x000A` | `PRIORITY` | `u8` (0..7) | No | No | Higher = more urgent; `0` is default |
-| `0x000B` | `INITIAL_CREDIT` | `u32` (`1..2^31-1`) | No | No | `BIDI` only; enables message credit ([§9](#9-message-credit-bidi--milestone-m1b)) |
+| `0x000B` | `INITIAL_CREDIT` | `u32` (`1..2^31-1`) | No | No | `BIDI` only (`MALFORMED` in any other mode; [§9](#9-message-credit-bidi)) |
 | `0x1000+` | *extensions* | — | Per TLV | No | See [§2.2](#22-reserved-namespaces--tag-ranges) |
 
 ### 4.2 Canonical Encoding Rules
@@ -184,11 +210,14 @@ Receiving an `ERROR` envelope transitions the channel to a terminally failed sta
 2. Encoding is canonical: a decoder **MUST** reject any hello that does not re-encode byte-for-byte identically to its input.
 3. Unknown **critical** extension: reject with `UNIMPLEMENTED`.
 4. Unknown **non-critical** extension: accept and preserve in `hello.extensions` for interceptors.
-5. Canonical hello bytes serve as the input for audit hashing and idempotency fingerprinting.
+5. Canonical hello bytes serve as the input for credential binding (`CredentialFactory`), audit hashing, and idempotency fingerprinting.
 
-### 4.3 Acceptor Behavior on Invalid Hello
+### 4.3 Acceptor Behavior on Invalid Hello & Open-Time Authentication
 
-If `ChannelHello` fails decoding, the acceptor **MUST** reset the L4 stream with reason `bad_hello`. No envelope is sent because no channel was established.
+1. **Invalid Hello:** If `ChannelHello` fails decoding, `accept_channel()` **MUST** reset the L4 stream with reason `bad_hello`. No envelope is sent because no channel was established.
+2. **Open-Time Authentication (Fail-Closed):** When an `authenticator` is supplied to `accept_channel()`, authentication runs **before** any `Channel` object is returned:
+   - On rejection, the acceptor maps non-`ProtocolError` exceptions to `UNAUTHENTICATED`, attempts a best-effort `ERROR(status, detail)` + `FIN` (bounded to `1.0 s`), resets the stream with reason `unauthenticated`, and re-raises.
+   - On task cancellation during authentication, the acceptor resets the stream with reason `cancelled` and re-raises.
 
 ---
 
@@ -196,7 +225,7 @@ If `ChannelHello` fails decoding, the acceptor **MUST** reset the L4 stream with
 
 ### 5.1 Binary Layout
 
-Exactly one envelope is carried per L4 transport chunk, bounded to `MAX_ENVELOPE_BYTES` (**60 KiB**). Each envelope begins with a 6-byte big-endian prefix (`>BBHH`), followed by `hlen` bytes of TLV headers, followed by the payload:
+Exactly one envelope is carried per L4 transport chunk, bounded to `MAX_ENVELOPE_BYTES` (**60 KiB**) and further capped by `stream.max_send_chunk` (if advertised; streams advertising `< PREFIX_LEN + 64` bytes are rejected with `RESOURCE_EXHAUSTED`). Each envelope begins with a 6-byte big-endian prefix (`>BBHH`), followed by `hlen` bytes of TLV headers, followed by the payload:
 
 ```
  0                   1                   2                   3
@@ -248,9 +277,9 @@ Any other bit set in `flags` is `MALFORMED`.
 | `0x000A` | `CREDIT` | `u32` (`1..2^31-1`) | Must | `CREDIT` | Message credit increment |
 | `0x000B` | `CREDENTIAL_TOKEN` | 1..8192 bytes | Must | `CONTROL` | Credential rotation token |
 | `0x000C` | `CREDENTIAL_POP` | 1..1024 bytes | Must | `CONTROL` | Proof-of-possession |
-| `0x000D` | `CONTROL_SEQ` | `u64 >= 1` | Must | `CONTROL` | Strictly increasing per sender |
+| `0x000D` | `CONTROL_SEQ` | `u64 >= 1` | Must | `CONTROL` | Strictly consecutive (`+1`, starting at `1`) per sender |
 | `0x000E` | `DRAIN` | ASCII 0..256 | Must | `CONTROL` | Channel-scoped drain signal |
-| `0x000F` | `NOT_EXECUTED` | 0 bytes | — | `ERROR` | **[Δ code] New.** Pre-dispatch rejection marker ([§12.2](#122-not_executed-δ-code)) |
+| `0x000F` | `NOT_EXECUTED` | 0 bytes | — | `ERROR` | Supported in L5 wire format; L6 runtime auto-attachment in [§12.2](#122-not_executed-δ-code) |
 
 Application trailers use tags `0x1000+` and are permitted on both `END` and `ERROR`.
 
@@ -279,10 +308,11 @@ logical message = DATA(FRAG_MORE) × n,  DATA(no FRAG_MORE)
 
 1. Headers are carried on the **first** fragment only; all subsequent fragments **MUST** have `hlen == 0`.
 2. `CONTROL`, `CREDIT`, `END`, or `ERROR` arriving mid-message is `MALFORMED`.
-3. Accumulated message bytes **MUST NOT** exceed `max_message_bytes` (default 4 MiB, hard cap 64 MiB); exceeding this is `RESOURCE_EXHAUSTED`.
-4. Fragment count **MUST NOT** exceed `max_fragments` (default 1024).
-5. An incomplete message at terminal arrival or transport `FIN` is `MALFORMED`.
-6. The logical message's header set is the first fragment's header set (exposed as `Message.headers`).
+3. **Outbound Mid-Message Safety:** Senders **MUST NOT** emit a terminal envelope while a multi-fragment `DATA` message is only partly on the wire; if transmission is aborted or cancelled mid-message, the sender **MUST** hard-reset the L4 stream instead of sending `ERROR`. (A concurrent contender that fails while waiting for the write lock has not started writing and **MUST NOT** abort an active multi-fragment send.)
+4. Accumulated message bytes **MUST NOT** exceed `max_message_bytes` (default 4 MiB, hard cap 64 MiB); exceeding this is `RESOURCE_EXHAUSTED`.
+5. Fragment count **MUST NOT** exceed `max_fragments` (default 1024).
+6. An incomplete message at terminal arrival or transport `FIN` is `MALFORMED`.
+7. The logical message's header set is the first fragment's header set (exposed as `Message.headers`).
 
 ---
 
@@ -296,13 +326,13 @@ Status codes are **append-only** — never renumbered or reused. Removed codes r
 |---|---|---|---|
 | `0` | `OK` | — | Both |
 | `1` | `CANCELLED` | Never | Both |
-| `2` | `INVALID_ARGUMENT` | Never | Handler |
-| `3` | `DEADLINE_EXCEEDED` | Never (budget spent) | Runtime |
+| `2` | `INVALID_ARGUMENT` | Never | Handler / L5 validation |
+| `3` | `DEADLINE_EXCEEDED` | Never (budget spent) | Runtime / L5 |
 | `4` | `NOT_FOUND` | Never | Runtime / Handler |
 | `5` | `ALREADY_EXISTS` | Never | Handler |
 | `6` | `PERMISSION_DENIED` | Never | Authz |
-| `7` | `RESOURCE_EXHAUSTED` | Retryable | Admission / Quota |
-| `8` | `FAILED_PRECONDITION` | Never | Handler / Runtime |
+| `7` | `RESOURCE_EXHAUSTED` | Retryable | Admission / Limits |
+| `8` | `FAILED_PRECONDITION` | Never | Handler / Runtime / L5 |
 | `9` | `ABORTED` | Retryable | Handler / Idempotency |
 | `10` | `OUT_OF_RANGE` | Never | Handler |
 | `11` | `UNIMPLEMENTED` | Never | Runtime |
@@ -314,26 +344,32 @@ Status codes are **append-only** — never renumbered or reused. Removed codes r
 | `17` | `MALFORMED` | Never | L5 |
 | `18` | `POLICY_DENIED` | Never | Policy |
 
-### 6.2 Unknown Status Codes **[Δ code]**
+### 6.2 Unknown Status Codes
 
 A receiver encountering an unregistered numeric status value:
 
 1. **MUST NOT** treat the terminal as `MALFORMED`.
 2. **MUST** map its semantics to `INTERNAL`.
-3. **MUST** preserve the raw numeric value for diagnostics (e.g., `RemoteError.raw_status`).
+3. **MUST** preserve the raw numeric value for diagnostics (`Terminal.raw_status` / `RemoteError.raw_status`).
 
 ### 6.3 Local Failure Mapping
 
-| Local Failure | Mapped Status |
-|---|---|
-| Transport or session lost | `UNAVAILABLE` |
-| L4 stream reset by peer | `CANCELLED` |
-| L4 byte-credit violation | `RESOURCE_EXHAUSTED` |
-| Channel deadline expired | `DEADLINE_EXCEEDED` |
-| Codec decode failure (server, request) | `INVALID_ARGUMENT` |
-| Codec decode failure (client, response) | `INTERNAL` (local); channel is cancelled |
-| Schema validation failure (request) | `INVALID_ARGUMENT` |
-| Unhandled handler exception | `INTERNAL` (message is exception class name only; never include stack trace) |
+| Local Failure | Mapped Status | Scope |
+|---|---|---|
+| Transport or session lost | `UNAVAILABLE` | Terminal (hard reset) |
+| L4 stream reset by peer | `CANCELLED` (or mapped `StreamError.status`) | Terminal |
+| L4 byte-credit violation | `RESOURCE_EXHAUSTED` | Terminal |
+| Channel deadline expired | `DEADLINE_EXCEEDED` | Terminal (graceful unless mid-write) |
+| Post-terminal FIN timeout | `DEADLINE_EXCEEDED` | Terminal (hard reset) |
+| Consecutive `CONTROL`/`CREDIT` flood (`> max_consecutive_control`) | `RESOURCE_EXHAUSTED` | Terminal (hard reset) |
+| Inbound quota / zero-credit / framing violation | `MALFORMED` | Terminal (hard reset) |
+| Local send quota exceeded, unmet `END(OK)` quota, send after close/peer `ERROR` | `FAILED_PRECONDITION` | Recoverable (pre-write) |
+| Codec decode failure (server, request) | `INVALID_ARGUMENT` | L6 |
+| Codec decode failure (client, response) | `INTERNAL` (local); channel cancelled | L6 |
+| Schema validation failure (request) | `INVALID_ARGUMENT` | L6 |
+| Unhandled handler exception | `INTERNAL` (exception class name only; never include stack trace) | L6 |
+
+> **Implementation Note:** Because `StreamError` subclasses `TimeoutError`, status-bearing exceptions (`StreamError`, `ChannelError`) **MUST** always be classified by `.status`, never by `isinstance(exc, TimeoutError)`.
 
 ---
 
@@ -375,32 +411,46 @@ Selection and validation rules:
 
 ---
 
-## 9. Message Credit (BIDI) — Milestone M1b
+## 9. Message Credit (BIDI)
 
 Byte-level flow control is handled by L4. Message credit provides optional application-level backpressure when individual messages trigger expensive work.
 
-1. **Enablement:** Enabled only when `hello.INITIAL_CREDIT` is present. Valid only in `BIDI`; presence in any other mode is `MALFORMED`.
-2. **Initial Window:** `INITIAL_CREDIT` sets the initial message window in **both** directions.
-3. **Consumption:** Each logical message consumes 1 credit, charged when its first fragment is sent.
-4. **Replenishment:** Receivers grant credit via a `CREDIT` envelope carrying the `CREDIT` header (`1..2^31-1`). Credit accumulates; exceeding `2^31-1` total is `MALFORMED`.
-5. **Violation:** Sending `DATA` with zero remaining credit is `MALFORMED`, terminating the channel.
-6. **Placement:** `CREDIT` is permitted only between complete messages, never mid-fragment.
-7. **Half-Close Release:** Receiving the peer's terminal disables message credit for the local send direction (L4 byte flow control still applies).
+1. **Enablement:** Enabled only when `hello.INITIAL_CREDIT > 0`. Valid only in `BIDI`; presence in any other mode is `MALFORMED`. Receiving a `CREDIT` envelope on a channel without `INITIAL_CREDIT` is `MALFORMED`.
+2. **Initial Window:** `INITIAL_CREDIT` sets the initial message window in **both** directions (`send_credit` and `recv_credit`).
+3. **Consumption & Reservation:** Each logical message consumes `1` credit:
+   - *Outbound:* `send()` reserves `1` credit **before** acquiring the write lock. If the call fails before any fragment is written (e.g., lock-wait timeout, cancellation, or pre-write validation), the reserved credit is **refunded** and waiters are woken.
+   - *Inbound:* credit (`recv_credit > 0`) is checked on the **first fragment** before buffering and decremented by `1` when the complete message is committed.
+4. **Replenishment:** Receivers grant credit via `channel.grant_credit(n)` (`1 <= n <= 2^31 - 1`). Credit accumulates:
+   - Inbound grant overflowing `MAX_CREDIT` (`2^31 - 1`) is `MALFORMED` (hard reset).
+   - Local `grant_credit(n)` overflowing `MAX_CREDIT` raises `RESOURCE_EXHAUSTED` locally.
+   - Local `grant_credit(n)` commits `recv_credit` **before** writing the `CREDIT` frame so a fast peer's immediate `DATA` reply cannot race ahead of local accounting (rolled back on recoverable pre-write failure).
+5. **Violation:** Receiving `DATA` with zero remaining `recv_credit` is `MALFORMED`, hard-resetting the channel.
+6. **Placement:** `CREDIT` is permitted only between complete messages (`RecvState.OPEN`), never mid-fragment (`MALFORMED`).
+7. **Half-Close Release:** Receiving the peer's **`END`** envelope (entering `AWAIT_FIN` or `ENDED`) releases message credit for the local send direction and wakes all blocked senders; the local send half remains open (L4 byte flow control still applies). Receiving the peer's **`ERROR`** envelope does **NOT** release credit — it **halts** local sending (`FAILED_PRECONDITION`).
 8. **Delivery:** `CREDIT` envelopes are consumed internally by L5 and **MUST NOT** be surfaced by `recv_message()`.
-9. **Local API:** Granted via `channel.grant_credit(n)`. Outbound sends with zero credit block, bounded by the operation deadline.
+9. **Blocking & Timeouts:** Outbound `send()` at zero credit blocks until credit is granted, credit is released by peer `END`, the channel terminates, or the effective deadline expires. A **caller timeout** or **task cancellation** while waiting for credit is **recoverable**.
+10. **Reader-Driven Processing:** Because `Channel` has no background reader ([§1.3](#13-l5-concurrency--reader-model)), inbound `CREDIT` frames are processed only while a task calls `recv_message()` / `recv()`. L6 and application code sending on credit-controlled `BIDI` channels **MUST** maintain a concurrent reader to avoid zero-credit deadlock.
+11. **Flood Protection:** `CREDIT` counts toward the `max_consecutive_control` consecutive control-plane limit ([§10](#10-control-frames) item 6).
 
 ---
 
-## 10. Control Frames — Milestone M1b
+## 10. Control Frames
 
 `CONTROL` envelopes carry channel-scoped out-of-band signals:
 
-1. **Sequencing:** `CONTROL_SEQ` **MUST** be strictly increasing per sender. Non-increasing values are `MALFORMED`.
-2. **Credential Rotation:** Carries `CREDENTIAL_TOKEN`, optional `CREDENTIAL_POP`, and `CONTROL_SEQ`. Validated against the peer's SPIFFE ID; failure terminates the channel with `UNAUTHENTICATED`.
-3. **Drain:** `DRAIN` signals *"no new work on this channel; finish in-flight work"*. Semantics are method-defined. (Session-level draining is an L4 concern.)
-4. **Placement:** Allowed only between complete messages while the sender's send half is open.
-5. **Delivery:** Surfaced via `channel.controls()` (async iterator); **MUST NOT** be returned by `recv_message()`.
-6. **Interim Behavior [Δ code]:** Until M1b ships, received `CONTROL` or `CREDIT` envelopes **MUST** terminate the channel with `UNIMPLEMENTED` (not `MALFORMED`), and `hello.INITIAL_CREDIT` **MUST** be rejected with `UNIMPLEMENTED` at hello time.
+1. **Sequencing:** `CONTROL_SEQ`, when present, **MUST** be strictly consecutive (`+1`, starting at `1`) per sender. Any gap, replay, or out-of-order value is `MALFORMED`.
+   - Unsequenced control frames (e.g., advisory `DRAIN`) are sent with `channel.send_control(headers=...)` or `channel.drain(reason=...)`. Callers **MUST NOT** place `CONTROL_SEQ` or credential headers in `send_control()`.
+   - Sequenced credential refreshes use `channel.refresh_credentials(token, pop=...)`, which allocates and commits `CONTROL_SEQ` under the write lock.
+2. **Credential Rotation:** Carries non-empty `CREDENTIAL_TOKEN` (`bytes`), optional `CREDENTIAL_POP` (`bytes`), and **required** `CONTROL_SEQ` (missing `CONTROL_SEQ` is `MALFORMED`).
+   - When an `authenticator` is configured, it is invoked asynchronously with `(updated_credentials, hello)`, bounded by `remaining_s()` (failing immediately with `DEADLINE_EXCEEDED` if `<= 0`) or `2 × terminal_fin_timeout` when no channel deadline is set.
+   - A `ChannelError` raised by `authenticator` preserves its status; `TimeoutError` maps to `DEADLINE_EXCEEDED`; any other exception maps to `UNAUTHENTICATED`. Any failure hard-resets the channel.
+   - Without an `authenticator`, the new token/pop/seq are recorded on `channel.credentials` with `claims = None` (never treated as verified).
+3. **Drain:** `DRAIN` is advisory (*"no new work on this channel; finish in-flight work"*); it does **not** close either half. Inbound `DRAIN` updates `channel.peer_draining = True` and `channel.peer_drain_reason`. (Session-level draining is L4; node-level draining is L6.)
+4. **Placement:** Allowed only between complete messages (`RecvState.OPEN`) while the sender's send half is open and not halted by peer `ERROR`.
+5. **Delivery & Error Handling:** `CONTROL` frames are consumed internally by `recv_message()` (never returned as messages) and surfaced via the optional **`on_control` callback** (`ControlHandler`, sync or async) configured on the `Channel`:
+   - If `on_control` raises a `ChannelError`, the channel aborts preserving its status; any other exception aborts with `INTERNAL`.
+   - Task cancellation during credential verification or `on_control` terminates the channel with `CANCELLED` (the frame was already consumed and cannot be silently skipped).
+6. **Flood Protection:** Receiving more than `max_consecutive_control` consecutive `CONTROL` / `CREDIT` envelopes without an intervening `DATA`, `END`, or `ERROR` aborts the channel with `RESOURCE_EXHAUSTED`. The streak lives on `ChannelProtocol` so recoverable caller timeouts do not reset it.
 
 ---
 
@@ -453,9 +503,9 @@ A client runtime **MAY** retry automatically only when **all** of the following 
 
 ### 12.2 `NOT_EXECUTED` **[Δ code]**
 
-The `NOT_EXECUTED` trailer (`0x000F`, 0 bytes, `ERROR` only) asserts that the handler was never invoked and no request `DATA` was processed.
+The `NOT_EXECUTED` trailer (`0x000F`, 0 bytes, `ERROR` only — wire support present in L5) asserts that the handler was never invoked and no request `DATA` was processed.
 
-The runtime **MUST** set `NOT_EXECUTED` on every pre-dispatch rejection:
+The L6 runtime **MUST** set `NOT_EXECUTED` on every pre-dispatch rejection:
 - Unknown kind or method
 - Mode mismatch
 - Unsupported media type or schema
@@ -476,19 +526,39 @@ Handlers **MUST NOT** set `NOT_EXECUTED`.
 
 ### 13.1 Deadlines
 
-1. `DEADLINE_MS` is relative; the acceptor computes its absolute deadline upon receiving `OPEN`.
-2. Every operation's effective timeout is `min(caller_timeout, channel_remaining)`, including lock acquisition waits.
-3. On channel deadline expiration, the channel terminates with `DEADLINE_EXCEEDED` (send `ERROR(DEADLINE_EXCEEDED)` if send half is open, otherwise reset stream).
-4. A timeout on a single receive is recoverable; a timeout after send I/O begins is terminal.
+1. `DEADLINE_MS` is relative; the acceptor computes its absolute monotonic deadline upon receiving `OPEN`. Explicit `deadline_at` values **MUST** be finite numbers (not `bool`, `NaN`, or `±inf`).
+2. Every operation arbitrates the earliest of up to three clocks, with tie-breaking priority:
+   `CHANNEL (0) < FIN (1) < CALLER (2)`.
+   The caller `timeout=` covers the full operation, including lock acquisition and credit waits.
+3. **Channel deadline expiration:** Terminates the channel with sticky `DEADLINE_EXCEEDED`:
+   - Outside an active write: initiates graceful `ERROR(DEADLINE_EXCEEDED)` + `FIN` (budgeted by `terminal_fin_timeout`, not the spent channel deadline), falling back to hard reset.
+   - During an active `stream.send()`: hard-resets immediately (bytes may already be on the wire).
+4. **Caller timeout disposition (§13.1.4):**
 
-### 13.2 Cancellation
+| Phase when caller `timeout=` expires | Disposition | Channel state |
+|---|---|---|
+| Waiting on `_write_lock` or `_recv_lock` | **Recoverable** (`DEADLINE_EXCEEDED`; reserved credit refunded) | Remains open |
+| Waiting for outbound message credit | **Recoverable** (`DEADLINE_EXCEEDED`) | Remains open |
+| Waiting in `stream.recv()` | **Recoverable** (`DEADLINE_EXCEEDED`) | Remains open |
+| Active `stream.send()` I/O | **Terminal** (`DEADLINE_EXCEEDED`; hard reset, fail closed) | Failed |
+
+### 13.2 Cancellation & Teardown
 
 | Kind | Mechanism | Peer Observation |
 |---|---|---|
-| **Graceful** | `ERROR(CANCELLED)` + `FIN` | `RemoteError(CANCELLED)` |
-| **Hard** | L4 stream reset | `CANCELLED` |
+| **Graceful** (`cancel(reason, graceful=True)`) | Background task sends `ERROR(CANCELLED)` (fixed text `"cancelled"`) + `FIN`, discards raw inbound frames until peer `FIN` within `terminal_fin_timeout`, else hard-resets | `RemoteError(CANCELLED)` |
+| **Hard** (`cancel(reason)`) | Immediate L4 stream reset (`reason[:64]`) | `CANCELLED` (or mapped reset status) |
 
-Implementations **SHOULD** attempt graceful cancellation first, falling back to hard reset after `terminal_fin_timeout`. Server channel termination **MUST** cancel the handler task. Simultaneous mutual cancellation resolves cleanly to `CANCELLED` on both sides.
+1. **Graceful Teardown Rules:**
+   - Graceful close runs only when `send_side` is `OPEN` and no multi-fragment `DATA` message is partly on the wire ([§5.6](#56-fragmentation--reassembly)).
+   - The terminal error is recorded **immediately** (sticky), while `send_closed` / `recv_closed` finalize when the background closer finishes. Callers awaiting transport closure call `await channel.wait_closed()` (shielded so cancelling one waiter does not cancel teardown).
+   - `aclose()` sends `END(OK)` if the send half is open and drains inbound frames until `FIN` within `terminal_fin_timeout`, falling back to `cancel("closed")`.
+   - `async with channel:` calls `aclose()` on normal exit and `cancel("aborted")` on exception.
+2. **Task Cancellation (`asyncio.CancelledError`) — Fail-Closed Contract:**
+   - While waiting for `_write_lock`, `_recv_lock`, or outbound message credit: **recoverable** (reserved credit refunded).
+   - During active `stream.send()`, active `stream.recv()`, or `CONTROL` handling: **terminal** (hard reset, sticky `CANCELLED`).
+   - Callers needing recoverable receive timeouts **MUST** pass `timeout=...` to `recv_message()` / `recv()` rather than wrapping the call in `asyncio.wait_for()` or `asyncio.timeout()`.
+3. Server channel termination **MUST** cancel the L6 handler task. Simultaneous mutual cancellation resolves cleanly to `CANCELLED` on both sides.
 
 ### 13.3 Outbound Context Propagation
 
@@ -666,9 +736,9 @@ All client call classes also expose `cancel()`, `remaining_s`, and `trailers` (p
 
 ### 17.4 Application Errors **[Δ code]**
 
-- Remote failures raise `RemoteError(status, message, retry_after_ms, detail, not_executed, raw_status)`.
-- Local API misuse (e.g., calling `respond()` twice) raises `CallError(FAILED_PRECONDITION)` before wire I/O.
-- Both inherit from `ProtocolError`.
+- Remote failures raise `RemoteError(status, message, retry_after_ms=, not_executed=, error_detail=, raw_status=)` (implemented in L5 under `ChannelError`).
+- Local API misuse (e.g., calling `respond()` twice) raises `CallError(FAILED_PRECONDITION)` before wire I/O (to be added in L6).
+- Both share the `ChannelError` / `ProtocolError` hierarchy.
 
 ---
 
@@ -679,15 +749,16 @@ All client call classes also expose `cancel()`, `remaining_s`, and `trailers` (p
 ```
 OPEN received
   1. Decode ChannelHello                → reset stream on failure (§4.3)
-  2. Admission (§15)                    → RESOURCE_EXHAUSTED / UNAVAILABLE + NOT_EXECUTED
-  3. Resolve kind → ServiceSpec         → UNIMPLEMENTED + NOT_EXECUTED
-  4. Resolve method → MethodSpec        → NOT_FOUND + NOT_EXECUTED
-  5. Verify mode match                  → INVALID_ARGUMENT + NOT_EXECUTED
-  6. Negotiate codec + schema (§7, §8)  → UNSUPPORTED_MEDIA + NOT_EXECUTED
-  7. Bind CallContext (deadline, trace)
-  8. Run server interceptors (§19)      → may terminate (+ NOT_EXECUTED)
-  9. Invoke handler
- 10. Finalize call (§17.2)
+  2. Open-time auth (if configured)     → ERROR(UNAUTHENTICATED) + reset (§4.3)
+  3. Admission (§15)                    → RESOURCE_EXHAUSTED / UNAVAILABLE + NOT_EXECUTED
+  4. Resolve kind → ServiceSpec         → UNIMPLEMENTED + NOT_EXECUTED
+  5. Resolve method → MethodSpec        → NOT_FOUND + NOT_EXECUTED
+  6. Verify mode match                  → INVALID_ARGUMENT + NOT_EXECUTED
+  7. Negotiate codec + schema (§7, §8)  → UNSUPPORTED_MEDIA + NOT_EXECUTED
+  8. Bind CallContext (deadline, trace)
+  9. Run server interceptors (§19)      → may terminate (+ NOT_EXECUTED)
+ 10. Invoke handler
+ 11. Finalize call (§17.2)
 ```
 
 ### 18.2 Client Open Pipeline
@@ -799,24 +870,31 @@ Core protocols are standard L7 services with no special runtime privileges other
 
 Every limit is configured and validated at component construction and enforced on the receive path.
 
-| Limit | Default | Hard Cap | Layer |
+| Limit | Default | Hard Cap / Bound | Layer |
 |---|---|---|---|
 | `MAX_HELLO_BYTES` | 3584 B | 3584 B | L5 |
 | Hello fields | 32 | 32 | L5 |
 | `MAX_ENVELOPE_BYTES` | 60 KiB | 60 KiB | L5 |
+| `stream.max_send_chunk` minimum | — | `PREFIX_LEN + 64` (70 B) | L5 |
+| `max_chunk_bytes` | `ChannelConfig` default | `min(config, stream.max_send_chunk)` | L5 |
 | Envelope header section | 4096 B | 60 KiB − 6 B | L5 |
 | Header fields per envelope | 32 | 256 | L5 |
 | `max_message_bytes` | 4 MiB | 64 MiB | L5 |
 | `max_fragments` | 1024 | — | L5 |
+| `max_consecutive_control` | `ChannelConfig` default | — | L5 |
+| `MAX_CREDIT` | — | `2^31 − 1` | L5 |
 | `DETAIL` | 1024 B | 1024 B | L5 |
 | `MESSAGE` | 256 chars | 256 chars | L5 |
+| Stream reset reason length | — | 64 chars (truncated) | L5 |
 | `terminal_fin_timeout` | 2 s | — | L5 |
+| Accept-time auth error send timeout | 1 s | 1 s | L5 |
 | `max_catalog_bytes` | 16 KiB | 64 KiB | L6 |
 | `max_concurrent_calls` | 1024 | — | L6 |
 | `reserved_core_calls` | 8 | — | L6 |
-| `max_deadline_ms` | 300,000 ms | `2^32 - 1` | L6 |
+| `max_deadline_ms` | 300,000 ms | `2^32 − 1` | L6 |
 | `idempotency_ttl_s` | 86,400 s | — | L6 |
 | Resolver `ttl_s` / `stale_s` | 5 s / 60 s | — | L6 |
+
 
 ---
 
@@ -837,11 +915,11 @@ Every limit is configured and validated at component construction and enforced o
 
 | Milestone | Scope | Exit Criteria |
 |---|---|---|
-| **M1** ✅ | Hello, envelope, fragmentation, status, `Channel` (mode, deadline, terminals) | Complete (see `[Δ code]` items for v1.1 deltas) |
-| **M1b** | `[Δ code]` fixes + `CREDIT`/`CONTROL` (or interim `UNIMPLEMENTED`) | Property tests for credit/control placement; `DATAGRAM` lifecycle tests |
+| **M1** ✅ | Hello, envelope, fragmentation, status, `Channel` (mode, deadline, terminals) | Complete |
+| **M1b** ✅ | Sans-I/O `ChannelProtocol`, `ERROR(CANCELLED)` ack (§3.3), unknown status (§6.2), required `METHOD`, `NOT_EXECUTED` wire header, `CREDIT` (§9), `CONTROL` (§10), fail-closed cancel/write-timeout (§13) | Complete |
 | **M2a** | `MethodSpec`, `ServiceSpec`, `Service` builder, `ContractRegistry`, catalog | Golden catalog bytes; boot-time mismatch errors |
-| **M2b** | 10 typed call classes, `CodecRegistry`, `SchemaRegistry` | All mode pairs tested over in-memory `ByteStream` |
-| **M2c** | Minimal `MeshNode` (dispatch §18.1, `open()`, finalization) | Pre-dispatch rejections carry `NOT_EXECUTED`; handler crash → clean `INTERNAL` |
+| **M2b** | 10 typed call classes, `CallError`, `CodecRegistry`, `SchemaRegistry`, per-message `CONTENT_TYPE` check (§7.4) | All mode pairs tested over in-memory `ByteStream` |
+| **M2c** | Minimal `MeshNode` (dispatch §18.1, `open()`, response completion §3.2.7, finalization) | Pre-dispatch rejections carry `NOT_EXECUTED` (§12.2); handler crash → clean `INTERNAL` |
 | **M3** | Core services (`meta`, `health`, `control`, `events`) | `Describe` round-trip; drain/resume state machine |
 | **M4** | Interceptors (trace, capability authz, quotas, audit) | Order tests; capability denial → `PERMISSION_DENIED` + `NOT_EXECUTED` |
 | **M5** | Discovery, `SessionPool`, retries, breaker, admission, `KEYED` idempotency | Retry-safety matrix tests; SPIFFE mismatch rejection |
@@ -899,5 +977,3 @@ The design **MUST**:
 - Avoid reuse of TLS private keys and Capchain signing keys.
 
 HPKE, Noise, and standardized AEAD constructions **SHOULD** be evaluated before selecting the final protocol. No E2E sealing mechanism is required for v1.
-
-

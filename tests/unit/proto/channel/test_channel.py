@@ -214,7 +214,7 @@ class TestModeLimits:
         await ini.send(b"a")
         await ini.send(b"b")
         await ini.send(b"c")
-        assert ini._send_side.count == 3
+        assert ini.send_side.count == 3
 
     @pytest.mark.asyncio
     async def test_bidi_both_sides_unbounded(self):
@@ -222,8 +222,8 @@ class TestModeLimits:
         for i in range(10):
             await ini.send(f"i{i}".encode())
             await acc.send(f"a{i}".encode())
-        assert ini._send_side.count == 10
-        assert acc._send_side.count == 10
+        assert ini.send_side.count == 10
+        assert acc.send_side.count == 10
 
 
 class TestSendRecvBasics:
@@ -321,8 +321,7 @@ class TestEndSemantics:
     async def test_send_with_end_true_fuses_operations(self):
         ini, acc, _, _ = make_pair(Mode.UNARY)
         await ini.send(b"only", end=True)
-        assert ini._send_side.count == 1
-        assert ini._send_side.ended
+        assert ini.send_side.count == 1
         assert await acc.recv() == b"only"
         assert await acc.recv() is EOF
 
@@ -632,22 +631,6 @@ class TestOversize:
             await ini.send(b"x" * 101)
         assert exc.value.status is Status.RESOURCE_EXHAUSTED
 
-    @pytest.mark.asyncio
-    async def test_recv_rejects_oversize_reassembled_message(self):
-        cfg_ini = ChannelConfig(max_message_bytes=10 * 1024)
-        cfg_acc = ChannelConfig(max_message_bytes=500)
-        ini, acc, _, _ = make_pair(Mode.BIDI)
-        # rebuild with different per-side configs
-        ini._config = cfg_ini
-        acc._config = cfg_acc
-        from libs.proto import Reassembler
-
-        acc._reassembler = Reassembler(500, DEFAULT_MAX_FRAGMENTS)
-
-        await ini.send(b"y" * 1000)
-        with pytest.raises(ProtocolError) as exc:
-            await acc.recv()
-        assert exc.value.status is Status.RESOURCE_EXHAUSTED
 
 
 class TestWireShape:

@@ -41,12 +41,11 @@ class Mode(IntEnum):
         return self in (Mode.UNARY, Mode.CLIENT_STREAM)
 
 
-
-
 class Idempotency(StrEnum):
-    NONE = "NONE"              # re-execution may duplicate effects
+    NONE = "NONE"  # re-execution may duplicate effects
     IDEMPOTENT = "IDEMPOTENT"  # inherently safe to re-execute
-    KEYED = "KEYED"            # server deduplicates on IDEMPOTENCY_KEY
+    KEYED = "KEYED"  # server deduplicates on IDEMPOTENCY_KEY
+
 
 class HelloTag(IntEnum):
     MODE = 0x0001

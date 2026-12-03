@@ -147,19 +147,39 @@ async def test_cancelled_send_reraises_cancellederror_and_kills_channel():
     assert cs.cancels == ["cancelled"]
 
 
-async def test_cancelled_recv_reraises_and_leaves_the_lock_free():
-    client, server, *_ = await channel_duo(Mode.BIDI, config=FRAG)
+async def test_cancelled_recv_reraises_and_leaves_the_lock_free(monkeypatch):
+    client, _server, cs, _ss = await channel_duo(Mode.BIDI, config=FRAG)
+
+    entered_recv = asyncio.Event()
+    original_recv = cs.recv
+
+    async def observed_recv(*, timeout=None):
+        entered_recv.set()
+        return await original_recv(timeout=timeout)
+
+    monkeypatch.setattr(cs, "recv", observed_recv)
     task = asyncio.create_task(client.recv_message(timeout=5))
-    await asyncio.sleep(0.05)
-    task.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await task
 
-    # The recv lock must have been released; a fresh receive still works.
-    await server.send(b"after-cancel")
-    msg = await asyncio.wait_for(client.recv_message(timeout=2), 2.0)
-    assert msg.data == b"after-cancel"
+    try:
+        # Ensure cancellation happens during stream I/O, not before it starts.
+        await asyncio.wait_for(entered_recv.wait(), timeout=2)
+        task.cancel()
 
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert not client._recv_lock.locked()
+        assert cs.cancels
+        assert client.send_closed and client.recv_closed
+
+        with pytest.raises(ProtocolError) as ei:
+            await client.recv_message(timeout=1)
+        assert ei.value.status is Status.CANCELLED
+
+    finally:
+        if not task.done():
+            task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
 
 async def test_cancellederror_is_never_converted_to_channelerror():
     client, *_ = await channel_duo(Mode.BIDI, config=FRAG)
@@ -240,12 +260,15 @@ async def test_expired_deadline_aborts_send_and_recv():
     with pytest.raises(ProtocolError) as ei:
         await client.send(b"too late")
     assert ei.value.status is Status.DEADLINE_EXCEEDED
+    await client.wait_closed()
+
     assert client.send_closed and client.recv_closed
     assert cs.cancels == ["deadline_exceeded"]
 
     with pytest.raises(ProtocolError) as ei2:
         await client.recv_message(timeout=1)
     assert ei2.value.status is Status.DEADLINE_EXCEEDED
+
 
 
 async def test_remaining_s_floors_at_zero():

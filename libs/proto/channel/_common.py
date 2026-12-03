@@ -10,14 +10,15 @@ from libs.proto.channel.tlv import TLVEntry
 from libs.proto.errors import ProtocolError, Status
 
 
-
 class _EOF:
     __slots__ = ()
+
     def __repr__(self) -> str:
         return "EOF"
 
 
-EOF :Final[_EOF] = _EOF()
+EOF: Final[_EOF] = _EOF()
+
 
 @dataclass(frozen=True, slots=True)
 class ChannelCredentials:
@@ -35,13 +36,11 @@ CredentialAuthenticator = Callable[
 ]
 
 
-
 ControlHandler = Callable[[ControlFrame], None | Awaitable[None]]
 CredentialFactory = Callable[
     [bytes, str, bytes],
     tuple[bytes, bytes] | Awaitable[tuple[bytes, bytes]],
 ]
-
 
 
 def extract_credentials(stream: Any, *, claims: Any = None) -> ChannelCredentials:
@@ -97,8 +96,21 @@ class ByteStream(Protocol):
 
     def cancel(self, reason: str = "cancelled") -> None: ...
 
+
 @runtime_checkable
 class ChannelPolicy(Protocol):
     def check_send(self, payload: bytes, headers: tuple[TLVEntry, ...]) -> None: ...
     def check_inbound(self, envelope: Envelope) -> None: ...
 
+
+class _OpenPolicy:
+    __slots__ = ()
+
+    def check_send(self, payload: bytes, headers: tuple[TLVEntry, ...]) -> None:
+        return None
+
+    def check_inbound(self, envelope: Envelope) -> None:
+        return None
+
+
+OPEN_POLICY: Final[_OpenPolicy] = _OpenPolicy()

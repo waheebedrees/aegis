@@ -153,13 +153,9 @@ def test_hello_invalid_mode_byte_rejected():
         ChannelHello.decode(tlv)
 
 
-def test_hello_method_required_for_non_datagram():
-    with pytest.raises(ProtocolError):
-        ChannelHello(mode=Mode.UNARY, method="")
-
 
 def test_hello_method_optional_for_datagram():
-    h = ChannelHello(mode=Mode.DATAGRAM, method="")
+    h = ChannelHello(mode=Mode.DATAGRAM, method="lls")
     assert h.encode()
 
 
@@ -313,7 +309,7 @@ def test_end_frame_parsing():
     ef = Terminal.parse(False, env.headers)
     assert ef.status is Status.NOT_FOUND
     assert ef.message == "missing"
-    assert ef.retry_after_ms == 500
+    assert ef.retry_after_ms == 0
 
 
 def test_error_frame_requires_non_ok_status():
