@@ -61,6 +61,12 @@ class SessionHost(Protocol):
     def reset(self, stream: Stream, status: Status, reason: str, *, notify: bool) -> None: ...
 
     def sweep_idle(self) -> bool: ...
+    def refuse_stream(self, stream_id: int, reason: str) -> None:
+        """Refuse a peer-opened stream without killing the session.
+
+        Enqueues a CANCEL for ``stream_id``.  Does not block, does not raise,
+        must be idempotent against a repeated SID (tombstone ensures that)."""
+
 
 
 @dataclass(frozen=True, slots=True)
@@ -86,6 +92,7 @@ class HostOps:
 
     grant_window: Callable[[Stream, int], None]
     on_progress: Callable[[Stream], None]
+    refuse_stream: Callable[[int, str], None]
 
     # notify is positional here and keyword-only at Host.reset — see below.
     reset: Callable[[Stream, Status, str, bool], None]
@@ -200,7 +207,14 @@ class Host:
     def sweep_idle(self) -> bool:
         return self._ops.sweep_idle()
 
+    def refuse_stream(self, stream_id: int, reason: str) -> None:
+        """Refuse a peer-opened stream without killing the session.
 
+        Enqueues a CANCEL for ``stream_id``.  Does not block, does not raise,
+        must be idempotent against a repeated SID (tombstone ensures that)."""
+
+        self._ops.refuse_stream(stream_id, reason)
+    
 def setup_port(session: Session, tls: TlsConnection) -> Host:
     return Host(
         HostOps(
@@ -223,5 +237,6 @@ def setup_port(session: Session, tls: TlsConnection) -> Host:
             ),
             reset=lambda st, s, r, n: session._reset_stream(st, s, r, notify=n),
             sweep_idle=lambda: session._sweep_idle(),
+            refuse_stream=session.refuse_stream,
         )
     )

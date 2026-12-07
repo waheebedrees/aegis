@@ -489,6 +489,13 @@ class CborCodec:
         raise ProtocolError(Status.MALFORMED, f"cbor simple {ai}")
 
 
+def cbor_encode(obj: Any, schema_id: str = "") -> bytes:
+    return CborCodec().encode(obj, schema_id)
+
+def cbor_decode(raw: bytes) -> Any:
+    return CborCodec().decode(raw)
+
+
 class CodecRegistry:
     """Immutable-after-freeze table keyed by content_type."""
 
@@ -500,6 +507,9 @@ class CodecRegistry:
         self._frozen = False
         for c in codecs:
             self.register(c)
+
+    def supported_types(self) -> tuple[str, ...]:
+        return tuple(sorted(self._by_ct))
 
     def register(self, codec: Codec) -> None:
         if self._frozen:

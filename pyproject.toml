@@ -20,11 +20,11 @@ dependencies = [
 
 members = [
   "libs",
-  "aegis/services/orchestrator", 
+  "aegis/services/orchestrator",
   "aegis/services/worker",
-  "aegis/services/tools", 
+  "aegis/services/tools",
   "aegis/services/llm-gateway",
-  "cli/*"
+  "cli/*",
 ]
 
 [dependency-groups]

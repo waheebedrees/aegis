@@ -103,7 +103,7 @@ def _decode_ascii(raw: bytes, name: str) -> str:
 class ChannelHello:
     mode: Mode
     method: str = ""
-    content_type: str = "application/cbor"
+    content_type: str = "application/octet-stream"
     deadline_ms: int = 0
     correlation_id: bytes = b""
     traceparent: str = ""

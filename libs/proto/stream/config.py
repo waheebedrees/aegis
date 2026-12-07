@@ -1,14 +1,10 @@
 from __future__ import annotations
 
 import enum
-import hashlib
 import math
 import struct
-from collections.abc import Callable
 from dataclasses import dataclass
 
-
-from libs.proto.errors import Status
 from libs.transport.frame import (
     DEFAULT_REGISTRY,
     FIXED_OVERHEAD,
@@ -45,6 +41,7 @@ RETIRED_RING_FACTOR = 8
 
 MAC_LEN = STREAM_MAC_BYTES
 
+FEATURE_BIDI = 0x01
 
 def _pos(value: object, name: str) -> None:
     if (

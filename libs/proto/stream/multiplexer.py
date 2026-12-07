@@ -229,7 +229,8 @@ class StreamMultiplexer:
         # this stream. Session bounds the refusal backlog (see OPEN_FLOOD).
         if len(self._streams) >= self._max_streams:
             self._mark_retired(sid)
-            raise TransportError("STREAM_LIMIT", str(len(self._streams)))
+            self._host.refuse_stream(sid, f"STREAM_LIMIT/{len(self._streams)}")
+            return
 
         st = Stream(
             self._host,

@@ -134,7 +134,10 @@ class AegisError(Exception):
     @property
     def fatal(self) -> bool:
         return self.scope is Scope.CONNECTION
-
+    
+    @property
+    def message(self):
+        return self.detail
 
 # Setup (TLS / SPIFFE / handshake pre-session)
 

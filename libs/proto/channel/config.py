@@ -43,7 +43,7 @@ class ChannelConfig:
     max_header_bytes: int = MAX_HDR_BYTES
     max_header_fields: int = 32
     hello_registry: HeaderRegistry = field(default_factory=lambda: HELLO_REGISTRY)
-
+    
     def __post_init__(self) -> None:
         _check_int_range(
             "max_message_bytes",

@@ -341,9 +341,6 @@ class SendSide:
         if not self.closed:
             self.status = SendState.FAILED
 
-    def commit_send_ended(self) -> None:
-        self.mark_end()
-
     def check_limit(self) -> bool:
         """True when the mode quota forbids another outbound message."""
         return self.limit is not None and self.count >= self.limit
@@ -951,6 +948,7 @@ class Channel:
         self._terminated = asyncio.Event()
         self._credit_ev.set()  # optimistic: cleared below if no credit
         self._closer: asyncio.Task[None] | None = None
+        self._controls: asyncio.Queue[ControlFrame | None] = asyncio.Queue(cfg.max_consecutive_control)
 
         # True while a multi-fragment DATA message is only partly on the
         # wire.  A terminal sent now would reach the peer mid-message and
@@ -983,6 +981,7 @@ class Channel:
         credentials: CredentialFactory | None = None,
         authenticator: CredentialAuthenticator | None = None,
         on_control: ControlHandler | None = None,
+        policy: ChannelPolicy | None = None,
     ) -> Channel:
         """Open a new channel over a transport session (initiator side).
 
@@ -1012,6 +1011,7 @@ class Channel:
             deadline_at=deadline,
             authenticator=authenticator,
             on_control=on_control,
+            policy=policy
         )
 
     # ── State properties ───────────────────────────────────────────────────
@@ -1533,6 +1533,10 @@ class Channel:
         if self._closer is not None:
             with contextlib.suppress(Exception):
                 await asyncio.shield(self._closer)
+                
+    async def controls(self) -> AsyncIterator[ControlFrame]:
+        while (frame := await self._controls.get()) is not None:
+            yield frame
 
     # ═══════════════════════════════════════════════════════════════════════
     # Context manager & async iterator
@@ -1807,6 +1811,12 @@ class Channel:
                 self._abort(exc)
             except Exception:
                 self._abort(ProtocolError(Status.INTERNAL, "control handler failed"))
+        else:
+            try:
+                self._controls.put_nowait(frame)
+            except asyncio.QueueFull:
+                self._abort(ProtocolError(Status.RESOURCE_EXHAUSTED, "control backlog full"))
+
 
     async def _verify_refreshed_credentials(self, frame: ControlFrame) -> None:
         """Verify a refreshed credential token via the authenticator.
@@ -1966,6 +1976,39 @@ class Channel:
                 return True
 
 
+    @property
+    def terminal_error(self) -> ChannelError | None:
+        """Sticky terminal error once the channel has terminated, else ``None``."""
+        return self._terminal_error
+
+    async def wait_terminated(self, *, timeout: float | None = None) -> ChannelError:
+        """Wait until the channel enters a terminal state and return its error.
+
+        If *timeout* is provided, raises ``ProtocolError(Status.DEADLINE_EXCEEDED, ...)``
+        when the caller timeout expires before termination.
+        """
+        validate_timeout(timeout)
+        if self._terminal_error is not None:
+            return self._terminal_error
+
+        caller_dl = _to_timeout(timeout)
+        while self._terminal_error is None:
+            rem = None if caller_dl is None else caller_dl - time.monotonic()
+            if rem is not None and rem <= 0:
+                raise ProtocolError(Status.DEADLINE_EXCEEDED, "operation deadline exceeded")
+            self._terminated.clear()
+            if self._terminal_error is not None:
+                return self._terminal_error
+            try:
+                async with asyncio.timeout(rem):
+                    await self._terminated.wait()
+            except TimeoutError:
+                raise ProtocolError(
+                    Status.DEADLINE_EXCEEDED, "operation deadline exceeded"
+                ) from None
+
+        return self._terminal_error
+
 # ═══════════════════════════════════════════════════════════════════════════
 # Factory functions
 # ═══════════════════════════════════════════════════════════════════════════
@@ -1979,6 +2022,7 @@ async def open_channel(
     deadline_at: float | None = None,
     authenticator: CredentialAuthenticator | None = None,
     on_control: ControlHandler | None = None,
+    policy:ChannelPolicy |None = None
 ) -> Channel:
     """Wrap an existing stream in a ``Channel`` as the initiator."""
     return Channel(
@@ -1989,6 +2033,7 @@ async def open_channel(
         deadline_at=deadline_at,
         authenticator=authenticator,
         on_control=on_control,
+        policy=policy
     )
 
 
@@ -1999,6 +2044,7 @@ async def accept_channel(
     deadline_at: float | None = None,
     authenticator: CredentialAuthenticator | None = None,
     on_control: ControlHandler | None = None,
+    policy:ChannelPolicy |None = None
 ) -> Channel:
     """Decode the hello from ``stream.open_payload`` and accept the channel.
 
@@ -2053,4 +2099,5 @@ async def accept_channel(
         credentials=creds,
         authenticator=authenticator,
         on_control=on_control,
+        policy=policy
     )

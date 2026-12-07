@@ -51,6 +51,7 @@ from libs.proto.stream.port import setup_port, Host
 from libs.transport.frame import (
     MAX_FRAME_BYTES,
     MAX_WINDOW_CREDIT,
+    MAX_STREAM_ID ,
     PING_NONCE_BYTES,
     Frame,
     FrameError,
@@ -65,10 +66,12 @@ from libs.transport.frame import (
     make_session_init,
     make_window_update,
     parse_reason,
+    parse_error_body,
 )
 from libs.proto.tls import TlsConnection
 from libs.proto.stream.config import (
     PROTOCOL_VERSION,
+    FEATURE_BIDI,
     CLOSE_WRITE_TIMEOUT,
     MAX_STREAM_WINDOW,
     MIN_STREAM_WINDOW,
@@ -752,13 +755,13 @@ class Session:
                     retryable=True,
                 )
             case FrameType.ERROR:
-                log.warning(
-                    "peer ERROR (untrusted) %s: %s",
-                    self._tag,
-                    safe_text(f.body.decode("ascii", "replace"), 256),
-                )
+                try:
+                    err_code, err_detail = parse_error_body(f.body)
+                except Exception:
+                    err_code, err_detail = "MALFORMED", "-"
+                log.warning("peer ERROR %s: code=%s detail=%s", self._tag, err_code, err_detail)
                 raise TransportError("PEER_ERROR", notify=False)
-
+            
             case FrameType.SESSION_INIT:
                 raise ProtocolViolation("DUPLICATE_HELLO")
             case _:
@@ -907,8 +910,15 @@ class Session:
         self._peer_max_frame = max_frame
         self._peer_window = window
         self._peer_max_streams = max_streams
-        self._mux.set_bidi(bool(negotiated))
+        self._mux.set_bidi(bool(negotiated & FEATURE_BIDI))
 
+    def refuse_stream(self, stream_id: int, reason: str) -> None:
+        if self._stopping or self._ctl is None:
+            return
+        if type(stream_id) is not int or not 0 < stream_id <= MAX_STREAM_ID:
+            return
+        self._ctl.enqueue_cancel(stream_id, safe_text(reason, 128))
+        
     async def close(self, reason: str = "local") -> None:
         self._request_stop(TransportError("LOCAL_CLOSE", reason, notify=True))
         await self._closed.wait()

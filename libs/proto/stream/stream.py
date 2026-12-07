@@ -534,3 +534,94 @@ class Stream:
     def wake(self) -> None:
         self._send_ev.set()
         self._recv_ev.set()
+
+
+    def _verify_chunk(self, seq: int, data: bytes, fin: bool, mac: bytes) -> None:
+        """Verify chunk before any receive-state mutation."""
+        try:
+            ok = self._signer.verify(self._stream_id, seq, fin, data, mac)
+            if ok is False:  # if your signer returns bool; raise-style is preferred
+                raise StreamError("VERIFY_FAILED")
+        except asyncio.CancelledError:
+            self._host.reset(
+                self,
+                Status.UNAUTHENTICATED,
+                "verify_failed",
+                notify=True,
+            )
+            raise
+        except BaseException as exc:
+            self._host.reset(
+                self,
+                Status.UNAUTHENTICATED,
+                "verify_failed",
+                notify=True,
+            )
+            detail = exc.code if isinstance(exc, StreamError) else type(exc).__name__
+            raise ProtocolViolation(
+                "VERIFY_FAILED",
+                detail,
+                status=Status.UNAUTHENTICATED,
+                notify=False,
+            ) from None
+
+    def deliver(self, chunk: StreamChunk) -> None:
+        if self._remote_fin:
+            raise ProtocolViolation("DATA_AFTER_FIN", str(self._stream_id))
+
+        if chunk.seq != self._recv_seq:
+            raise ProtocolViolation(
+                "SEQ",
+                f"expected {self._recv_seq}, got {chunk.seq}",
+            )
+
+        if self._recv_buffered + len(chunk.data) > self._window:
+            raise ProtocolViolation(
+                "FLOW_CONTROL",
+                str(self._stream_id),
+                status=Status.RESOURCE_EXHAUSTED,
+            )
+
+        # Verify BEFORE mutating sequence, buffer, or FIN state.
+        self._verify_chunk(chunk.seq, chunk.data, chunk.fin, chunk.mac)
+
+        # Commit wire order now; data is already authenticated.
+        self._recv_seq += 1
+        self._recv_buffered += len(chunk.data)
+        self._buf.append((chunk.seq, chunk.data, chunk.fin, chunk.mac))
+        self._remote_fin = chunk.fin
+        self._touched = time.monotonic()
+        self._recv_ev.set()
+
+        # Safe because _buf is non-empty; retirement occurs only after recv drains.
+        self._host.on_progress(self)
+
+    async def recv(self, *, timeout: float | None = None) -> bytes | None:
+        """Next verified chunk; None once the peer FINs and the buffer drains."""
+
+        async with self._recv_lock:
+            # Use your fixed deadline code here; it must include lock wait.
+            if timeout is None:
+                head = await self._next_chunk()
+            else:
+                try:
+                    async with asyncio.timeout(timeout):
+                        head = await self._next_chunk()
+                except asyncio.TimeoutError:
+                    raise StreamError("RECV_TIMEOUT", str(self.stream_id)) from None
+
+            if head is None:
+                return None
+
+            seq, data, fin, mac = head
+
+            # Already verified in deliver().
+            if self._reset_status is None:
+                self._recv_buffered -= len(data)
+                self._touched = time.monotonic()
+                self._host.grant_window(self, len(data))
+                self._host.on_progress(self)
+
+            if fin and data == b"":
+                return None
+            return data

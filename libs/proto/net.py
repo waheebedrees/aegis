@@ -406,7 +406,7 @@ class Dialer:
 
 async def serve(
     listener: Listener,
-    handle_stream: Callable[["Session", "Stream"], Awaitable[None]],
+    handle_stream: Callable[["Stream"], Awaitable[None]],
     *,
     on_session_error: Callable[[Session, BaseException], None] | None = None,
 ) -> None:
@@ -422,9 +422,9 @@ async def serve(
       * propagates handler exceptions via `on_session_error` if provided
     """
 
-    async def per_stream(session: Session, stream: Stream) -> None:
+    async def per_stream(stream: Stream) -> None:
         try:
-            await handle_stream(session, stream)
+            await handle_stream(stream)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -442,7 +442,6 @@ async def serve(
         while True:
             try:
                 stream = await session.accept()
-
             except StreamError as exc:
                 if exc.status in (Status.UNAVAILABLE, Status.CANCELLED):
                     return
@@ -463,7 +462,7 @@ async def serve(
                     on_session_error(session, exc)
                 return
             asyncio.create_task(
-                per_stream(session, stream),
+                per_stream(stream),
                 name=f"stream:{session.peer_id}:{stream.kind}",
             )
 
@@ -472,3 +471,4 @@ async def serve(
             per_session(session),
             name=f"session-loop:{session.peer_id}",
         )
+

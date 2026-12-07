@@ -194,7 +194,7 @@ class TlsConnection:
 
     reader: asyncio.StreamReader
     writer: asyncio.StreamWriter
-    tls_object: object = field(repr=False)
+    tls_object:  ssl.SSLObject = field(repr=False)
     peer_id: str
     alpn: str
     tls_version: str
