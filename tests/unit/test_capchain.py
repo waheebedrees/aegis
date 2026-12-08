@@ -19,13 +19,11 @@ from aegis.clock import (
     SystemClock,
     require_within_skew,
 )
-from libs.transport.stream_session import (
-    Stream,
-    StreamError,
-    Transport,
-    TransportConfig,
-    TransportError,
-)
+from libs.proto.errors import StreamError, TransportError
+from libs.proto.stream.stream import Stream
+from libs.proto.stream.session import Session as Transport
+from libs.proto.stream.config import TransportConfig
+
 from libs.proto.tls.tls import TlsConnection, TLSSetupError
 from pydantic import BaseModel, Field
 
@@ -1796,7 +1794,7 @@ async def test_19_replay_store_state(server_node, client_node, gateway_node):
             )
 
 
-async def stolen_governor_key_plus_agent_identity(server_node, client_node, gateway_node):
+async def test_stolen_governor_key_plus_agent_identity(server_node, client_node, gateway_node):
     """Expected to PASS today. That pass is the vulnerability."""
     cfg = TransportConfig(stream_window=4 * 1024)
     async with transport_pair(server_node, client_node, gateway_node) as (
@@ -1921,7 +1919,7 @@ async def test_20_stolen_governor_key_attacker_cnf_rejected_v2(
             assert ei.value.code == "CNF_NOT_REGISTERED"
 
 
-async def stolen_governor_key_alone_rejected(server_node, client_node, gateway_node):
+async def test_stolen_governor_key_alone_rejected(server_node, client_node, gateway_node):
     """Expected to be REJECTED. If this passes, things are worse than I claimed."""
     cfg = TransportConfig(stream_window=4 * 1024)
     async with transport_pair(server_node, client_node, gateway_node) as (
