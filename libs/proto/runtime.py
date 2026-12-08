@@ -372,14 +372,14 @@ class MeshNode:
                 await self._listener.close()
                 self._listener = None
 
-    async def _handle_stream(self, session: Session, stream: Stream) -> None:
+    async def _handle_stream(self, stream: Stream) -> None:
         """Dispatch one incoming stream to the right service handler."""
         kind = stream.kind
 
         # 1. Resolve service by kind
         svc = self._services.resolve(kind)
         if svc is None:
-            log.debug("unknown service kind=%s peer=%s", kind, session.peer_id)
+            log.debug("unknown service kind=%s peer=%s", kind, stream.peer_id)
             stream.cancel(f"unsupported_protocol:{kind}"[:64])
             return
 
@@ -390,7 +390,7 @@ class MeshNode:
             log.warning(
                 "bad channel hello kind=%s peer=%s: %s",
                 kind,
-                session.peer_id,
+                stream.peer_id,
                 exc,
             )
             with contextlib.suppress(Exception):
@@ -446,7 +446,7 @@ class MeshNode:
                 "handler crashed kind=%s method=%s peer=%s",
                 kind,
                 hello.method,
-                session.peer_id,
+                stream.peer_id,
             )
             with contextlib.suppress(Exception):
                 await channel.fail(Status.INTERNAL, "handler error")
