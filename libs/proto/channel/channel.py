@@ -1014,6 +1014,69 @@ class Channel:
             policy=policy
         )
 
+
+    @classmethod
+    async def accept_channel(
+        cls,
+        stream: ByteStream,
+        *,
+        config: ChannelConfig | None = None,
+        deadline_at: float | None = None,
+        authenticator: CredentialAuthenticator | None = None,
+        on_control: ControlHandler | None = None,
+        policy:ChannelPolicy |None = None
+    ) -> Channel:
+
+        cfg = config if config is not None else ChannelConfig()
+        try:
+            hello = ChannelHello.decode(stream.open_payload, registry=cfg.hello_registry)
+        except ProtocolError:
+            with contextlib.suppress(Exception):
+                stream.cancel("bad_hello")
+            raise
+
+        creds = extract_credentials(stream)
+
+        if authenticator is not None:
+            try:
+                claims = await _run_maybe_async(authenticator, creds, hello)
+            except Exception as exc:
+                err = (
+                    exc
+                    if isinstance(exc, ProtocolError)
+                    else ProtocolError(Status.UNAUTHENTICATED, "authentication failed")
+                )
+                with contextlib.suppress(Exception):
+                    err_env = Envelope(MsgType.ERROR, headers=make_end_headers(err.status, err.detail))
+                    await stream.send(
+                        encode_envelope(err_env, registry=cfg.registry),
+                        fin=True,
+                        timeout=1.0,
+                    )
+                with contextlib.suppress(Exception):
+                    stream.cancel("unauthenticated")
+                raise err from None
+            creds = ChannelCredentials(
+                peer_id=creds.peer_id,
+                channel_binding=creds.channel_binding,
+                token=creds.token,
+                pop=creds.pop,
+                seq=0,
+                claims=claims,
+            )
+
+        return cls(
+            stream,
+            hello,
+            role=Role.ACCEPTOR,
+            config=cfg,
+            deadline_at=deadline_at,
+            credentials=creds,
+            authenticator=authenticator,
+            on_control=on_control,
+            policy=policy
+        )
+
     # ── State properties ───────────────────────────────────────────────────
 
     @property
@@ -1407,6 +1470,7 @@ class Channel:
                 if isinstance(event, TerminalDone):
                     self._fin_deadline = None
                     self._fin_fresh = False
+                    self._close_controls()
                     self._wake_credit_waiters()
                     if event.remote_error is not None:
                         raise self._terminate(
@@ -1883,6 +1947,7 @@ class Channel:
         self._terminal_error = err  # sticky
         self._terminated.set()
         self._wake_credit_waiters()
+        self._close_controls()
         proto = self._proto
 
         if (
@@ -1910,6 +1975,16 @@ class Channel:
         """Reset the transport stream (best effort)."""
         with contextlib.suppress(Exception):
             self._stream.cancel(reason[:64])
+
+
+    def _close_controls(self):
+        try:
+            self._controls.put_nowait(None)
+        except asyncio.QueueFull:
+            with contextlib.suppress(asyncio.QueueEmpty):
+                self._controls.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                self._controls.put_nowait(None)
 
     async def _close_gracefully(self, status: Status) -> None:
         """Background task: send ``ERROR(status)`` + FIN, then drain peer FIN.
@@ -2009,9 +2084,7 @@ class Channel:
 
         return self._terminal_error
 
-# ═══════════════════════════════════════════════════════════════════════════
-# Factory functions
-# ═══════════════════════════════════════════════════════════════════════════
+
 
 
 async def open_channel(
@@ -2060,43 +2133,12 @@ async def accept_channel(
             stream.cancel("bad_hello")
         raise
 
-    creds = extract_credentials(stream)
-
-    if authenticator is not None:
-        try:
-            claims = await _run_maybe_async(authenticator, creds, hello)
-        except Exception as exc:
-            err = (
-                exc
-                if isinstance(exc, ProtocolError)
-                else ProtocolError(Status.UNAUTHENTICATED, "authentication failed")
-            )
-            with contextlib.suppress(Exception):
-                err_env = Envelope(MsgType.ERROR, headers=make_end_headers(err.status, err.detail))
-                await stream.send(
-                    encode_envelope(err_env, registry=cfg.registry),
-                    fin=True,
-                    timeout=1.0,
-                )
-            with contextlib.suppress(Exception):
-                stream.cancel("unauthenticated")
-            raise err from None
-        creds = ChannelCredentials(
-            peer_id=creds.peer_id,
-            channel_binding=creds.channel_binding,
-            token=creds.token,
-            pop=creds.pop,
-            seq=0,
-            claims=claims,
-        )
-
     return Channel(
         stream,
         hello,
         role=Role.ACCEPTOR,
         config=cfg,
         deadline_at=deadline_at,
-        credentials=creds,
         authenticator=authenticator,
         on_control=on_control,
         policy=policy

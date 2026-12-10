@@ -784,7 +784,8 @@ class Terminal:
         status, raw_status = status_from_wire(value)
         if is_error and status is Status.OK:
             raise _bad(inbound, "ERROR cannot carry Status.OK")
-
+        if not is_error and status is not Status.OK:
+            raise _bad(inbound, "end requires  Status.OK")
         msg_entry = by_tag.get(int(HeaderTag.MESSAGE))
         message = ""
         if msg_entry is not None:
