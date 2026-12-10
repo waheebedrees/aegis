@@ -53,6 +53,7 @@ class MemoryStream:
         outbox: asyncio.Queue,
         *,
         kind: str = "test",
+        open_token: bytes = b"",
         open_payload: bytes = b"",
         peer_id: str = "peer",
     ) -> None:
@@ -60,6 +61,7 @@ class MemoryStream:
         self._outbox = outbox
         self.kind = kind
         self.open_payload = open_payload
+        self.open_token= open_token
         self.channel = types.SimpleNamespace(peer_id=peer_id)
 
         # observability
