@@ -7,10 +7,17 @@ import time
 from collections.abc import Callable
 
 from libs.proto.authz.capability import (
-    POP_LEN, AuthzError, CapabilityKey, CapabilityVerifier, Grant, Presenter, Purpose, present,
+    POP_LEN,
+    AuthzError,
+    CapabilityKey,
+    CapabilityVerifier,
+    Grant,
+    Presenter,
+    Purpose,
+    present,
 )
 from libs.proto.channel._common import ByteStream, ChannelCredentials
-from libs.proto.channel.channel import Channel          # adjust path
+from libs.proto.channel.channel import Channel 
 from libs.proto.channel.config import ChannelConfig
 from libs.proto.channel.hello import ChannelHello
 from libs.proto.channel.limits import Role
@@ -18,18 +25,20 @@ from libs.proto.errors import ProtocolError, Status
 from libs.proto.stream.session import Session
 
 __all__ = [
-    "ChannelAuthorizer", "accept_authorized_channel", "enforce_expiry",
-    "open_authorized_channel", "refresh_capability",
+    "ChannelAuthorizer",
+    "accept_authorized_channel",
+    "enforce_expiry",
+    "open_authorized_channel",
+    "refresh_capability",
 ]
 
 _SCOPE_CODES = frozenset({"AUDIENCE", "SCOPE_KIND", "SCOPE_METHOD", "SCOPE_MODE"})
-_PERMISSION_DENIED = getattr(Status, "PERMISSION_DENIED", Status.UNAUTHENTICATED)
 _CONTROL_HEADER_OVERHEAD = 64  # TLV framing for token + pop + CONTROL_SEQ (conservative)
 
 
 def _reject(code: str) -> ProtocolError:
     # Only the stable code reaches the wire (accept_channel echoes err.detail).
-    status = _PERMISSION_DENIED if code in _SCOPE_CODES else Status.UNAUTHENTICATED
+    status = Status.PERMISSION_DENIED if code in _SCOPE_CODES else Status.UNAUTHENTICATED
     return ProtocolError(status, f"unauthorized:{code}")
 
 
@@ -79,15 +88,21 @@ class ChannelAuthorizer:
                 raise _reject("BAD_SEQ")
             purpose = Purpose.REFRESH
             # The proof was produced by the peer, i.e. the opposite role.
-            presenter = (
-                Presenter.ACCEPTOR if self._local is Role.INITIATOR else Presenter.INITIATOR
-            )
+            presenter = Presenter.ACCEPTOR if self._local is Role.INITIATOR else Presenter.INITIATOR
         try:
             grant = self._verifier.verify(
-                token=creds.token, pop=creds.pop, peer_id=creds.peer_id,
-                channel_binding=creds.channel_binding, kind=self._kind,
-                hello_raw=self._hello_raw, method=hello.method, mode=int(hello.mode),
-                purpose=purpose, presenter=presenter, seq=seq, now=self._clock(),
+                token=creds.token,
+                pop=creds.pop,
+                peer_id=creds.peer_id,
+                channel_binding=creds.channel_binding,
+                kind=self._kind,
+                hello_raw=self._hello_raw,
+                method=hello.method,
+                mode=int(hello.mode),
+                purpose=purpose,
+                presenter=presenter,
+                seq=seq,
+                now=self._clock(),
             )
         except AuthzError as exc:
             raise _reject(exc.code) from None
@@ -123,8 +138,12 @@ async def accept_authorized_channel(
     )
     # Channel.accept_channel, NOT the module-level accept_channel (it skips auth).
     return await Channel.accept_channel(
-        stream, config=config, deadline_at=deadline_at,
-        authenticator=authz, on_control=on_control, policy=policy,
+        stream,
+        config=config,
+        deadline_at=deadline_at,
+        authenticator=authz,
+        on_control=on_control,
+        policy=policy,
     )
 
 
@@ -148,20 +167,37 @@ async def open_authorized_channel(
     With `peer_verifier`, acceptor credential refreshes are verified too.
     """
     cfg = config if config is not None else ChannelConfig()
-    raw = hello.encode(registry=cfg.hello_registry)   # identical to what open_channel sends
+    raw = hello.encode(registry=cfg.hello_registry)  # identical to what open_channel sends
 
     def credentials(cb: bytes, kind_: str, payload: bytes) -> tuple[bytes, bytes]:
         if kind_ != kind or payload != raw:
             raise ProtocolError(Status.INTERNAL, "credential context mismatch")
-        return present(chain, key, channel_binding=cb, kind=kind, hello_raw=payload,
-                       method=hello.method, mode=int(hello.mode))
+        return present(
+            chain,
+            key,
+            channel_binding=cb,
+            kind=kind,
+            hello_raw=payload,
+            method=hello.method,
+            mode=int(hello.mode),
+        )
 
-    authz = None if peer_verifier is None else ChannelAuthorizer(
-        peer_verifier, kind=kind, hello_raw=raw, local_role=Role.INITIATOR, clock=clock
+    authz = (
+        None
+        if peer_verifier is None
+        else ChannelAuthorizer(
+            peer_verifier, kind=kind, hello_raw=raw, local_role=Role.INITIATOR, clock=clock
+        )
     )
     return await Channel.open_channel(
-        transport, kind, hello, config=cfg, credentials=credentials,
-        authenticator=authz, on_control=on_control, policy=policy,
+        transport,
+        kind,
+        hello,
+        config=cfg,
+        credentials=credentials,
+        authenticator=authz,
+        on_control=on_control,
+        policy=policy,
     )
 
 
@@ -173,14 +209,23 @@ async def refresh_capability(
     if len(chain) + POP_LEN + _CONTROL_HEADER_OVERHEAD > cfg.max_header_bytes:
         raise AuthzError("TOKEN_TOO_LARGE", "chain exceeds CONTROL header budget")
     hello = channel.hello
-    raw = hello.encode(registry=cfg.hello_registry)   # canonical: same bytes as OPEN
+    raw = hello.encode(registry=cfg.hello_registry)  # canonical: same bytes as OPEN
     cb = channel.credentials.channel_binding
     presenter = _presenter(channel.role)
 
     def pop_for(seq: int) -> bytes:
-        return present(chain, key, channel_binding=cb, kind=channel.kind, hello_raw=raw,
-                       method=hello.method, mode=int(hello.mode),
-                       purpose=Purpose.REFRESH, presenter=presenter, seq=seq)[1]
+        return present(
+            chain,
+            key,
+            channel_binding=cb,
+            kind=channel.kind,
+            hello_raw=raw,
+            method=hello.method,
+            mode=int(hello.mode),
+            purpose=Purpose.REFRESH,
+            presenter=presenter,
+            seq=seq,
+        )[1]
 
     return await channel.refresh_credentials(chain, pop_factory=pop_for, timeout=timeout)
 

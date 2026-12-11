@@ -9,9 +9,9 @@ from typing import Any
 
 _CAP_RE = re.compile(r"^[a-z][a-z0-9_]*(:[a-z0-9_*]+){1,3}$")
 
+
 class ContractError(ValueError):
     """Boot-time contract declaration or registration failure (§16.2)."""
-
 
 
 @enum.unique
@@ -20,7 +20,7 @@ class AuthKind(enum.IntEnum):
 
     MTLS_ONLY = 1  # Authenticated SPIFFE peer + node policy
     CAPABILITY = 2  # mTLS + static peer capability check
-    CAPCHAIN =  3  # mTLS + capchain Token in OPEN + channel-bound PoP
+    CAPCHAIN = 3  # mTLS + capchain Token in OPEN + channel-bound PoP
 
 
 @dataclass(frozen=True, slots=True)
