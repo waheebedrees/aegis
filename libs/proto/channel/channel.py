@@ -1562,6 +1562,7 @@ class Channel:
             await self._write_raw(raw, fin=False, caller_dl=caller_dl)
             self._proto.commit_control_seq(seq)
             return seq
+        
     # ═══════════════════════════════════════════════════════════════════════
     # Lifecycle
     # ═══════════════════════════════════════════════════════════════════════
@@ -2106,7 +2107,7 @@ async def open_channel(
     on_control: ControlHandler | None = None,
     policy:ChannelPolicy |None = None
 ) -> Channel:
-    """Wrap an existing stream in a ``Channel`` as the initiator."""
+    """ module level for testing """
     return Channel(
         stream,
         hello,
@@ -2128,12 +2129,7 @@ async def accept_channel(
     on_control: ControlHandler | None = None,
     policy:ChannelPolicy |None = None
 ) -> Channel:
-    """Decode the hello from ``stream.open_payload`` and accept the channel.
-
-    If *authenticator* is provided and authentication fails, an
-    ``ERROR(UNAUTHENTICATED)`` terminal is sent, the stream is cancelled,
-    and no ``Channel`` is returned (fail-closed).
-    """
+    """ module level for testing """
     cfg = config if config is not None else ChannelConfig()
     try:
         hello = ChannelHello.decode(stream.open_payload, registry=cfg.hello_registry)
