@@ -1528,31 +1528,40 @@ class Channel:
                 raise
 
     async def refresh_credentials(
-        self, token: bytes, pop: bytes = b"", *, timeout: float | None = None
+        self,
+        token: bytes,
+        pop: bytes = b"",
+        *,
+        pop_factory: Callable[[int], bytes] | None = None,
+        timeout: float | None = None,
     ) -> int:
         """Send a sequenced credential-refresh CONTROL frame.
 
-        Returns the allocated ``CONTROL_SEQ``.  The peer's authenticator
-        verifies the token; rejection terminates the channel.
+        ``pop_factory(seq)`` (sync) is called under the send lock with the
+        allocated CONTROL_SEQ, so the proof can bind it.
         """
         if type(token) is not bytes or not token:
             raise ProtocolError(Status.INVALID_ARGUMENT, "token must be non-empty bytes")
-        if type(pop) is not bytes:
+        if pop_factory is not None and pop:
+            raise ProtocolError(Status.INVALID_ARGUMENT, "pass pop or pop_factory, not both")
+        if pop_factory is None and type(pop) is not bytes:
             raise ProtocolError(Status.INVALID_ARGUMENT, "pop must be bytes")
-
         validate_timeout(timeout)
         self._check_terminate()
         caller_dl = _to_timeout(timeout)
         async with self._locked(self._write_lock, caller_dl):
             self._check_terminate()
             seq = self._proto.next_control_seq()
+            if pop_factory is not None:
+                pop = pop_factory(seq)  # no await: nothing else can take this seq
+                if type(pop) is not bytes:
+                    raise ProtocolError(Status.INVALID_ARGUMENT, "pop_factory must return bytes")
             raw = self._proto.prepare_control(
                 make_control_headers(seq=seq, credential_token=token, credential_pop=pop)
             )
             await self._write_raw(raw, fin=False, caller_dl=caller_dl)
             self._proto.commit_control_seq(seq)
             return seq
-
     # ═══════════════════════════════════════════════════════════════════════
     # Lifecycle
     # ═══════════════════════════════════════════════════════════════════════

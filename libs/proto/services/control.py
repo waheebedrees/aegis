@@ -15,8 +15,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any, Awaitable, Protocol, runtime_checkable
 
-from libs.proto.channel.hello import Mode
-from libs.proto.registry import method, service
+from libs.proto.registry import unary_unary, service
 
 __all__ = ["ControlService", "NodeControl"]
 
@@ -49,7 +48,7 @@ class ControlService:
         """Register an application-specific reload handler."""
         self._reload_callback = callback
 
-    @method("Drain", mode=Mode.UNARY)
+    @unary_unary("Drain")
     async def drain_method(self, call: Any) -> None:
         """Signal the node to stop accepting new channels."""
         req = await call.recv()
@@ -57,14 +56,14 @@ class ControlService:
         self._node.drain(reason)
         await call.send({"status": "ok"}, end=True)
 
-    @method("Resume", mode=Mode.UNARY)
+    @unary_unary("Resume")
     async def resume_method(self, call: Any) -> None:
         """Undo a drain — resume accepting channels."""
         await call.recv()
         self._node.resume()
         await call.send({"status": "ok"}, end=True)
 
-    @method("Reload", mode=Mode.UNARY)
+    @unary_unary("Reload")
     async def reload_method(self, call: Any) -> None:
         """Trigger a configuration or service reload."""
         await call.recv()
@@ -74,7 +73,7 @@ class ControlService:
                 await result
         await call.send({"status": "ok"}, end=True)
 
-    @method("Shutdown", mode=Mode.UNARY)
+    @unary_unary("Shutdown")
     async def shutdown_method(self, call: Any) -> None:
         """Graceful shutdown with optional deadline."""
         req = await call.recv()

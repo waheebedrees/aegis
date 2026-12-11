@@ -8,9 +8,8 @@ Ping      application-level liveness check and RTT measurement.
 from __future__ import annotations
 
 import time
-
-from libs.proto.channel.hello import Mode
-from libs.proto.registry import ServiceRegistry, method, service
+from typing import Any
+from libs.proto.registry import ServiceRegistry, unary_unary, service
 
 
 __all__ = ["MetaService"]
@@ -23,16 +22,16 @@ class MetaService:
     def __init__(self, registry: ServiceRegistry) -> None:
         self._registry = registry
 
-    @method("Describe", mode=Mode.UNARY)
-    async def describe(self, call: "ServerCall") -> None:  # noqa: F821
+    @unary_unary("Describe")
+    async def describe(self, call: Any) -> None:  # noqa: F821
         """Return the full service catalog."""
         # Consume the request (may be empty / null).
         await call.recv()
         catalog = self._registry.catalog()
         await call.send(catalog, end=True)
 
-    @method("Ping", mode=Mode.UNARY)
-    async def ping(self, call: "ServerCall") -> None:  # noqa: F821
+    @unary_unary("Ping")
+    async def ping(self, call: Any) -> None:  # noqa: F821
         """Echo with a server timestamp for RTT measurement."""
         req = await call.recv()
         await call.send(

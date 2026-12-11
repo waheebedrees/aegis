@@ -17,9 +17,8 @@ Decorators ``@service`` and ``@method`` provide a declarative API::
 """
 
 from __future__ import annotations
-import re
-import grpc
 
+import re
 from dataclasses import dataclass
 from typing import Any, Awaitable, Callable
 
@@ -291,7 +290,7 @@ def method(
     return decorator
 
 
-def unary(
+def unary_unary(
     name: str,
     *,
     request_schema: str = "",
@@ -300,29 +299,75 @@ def unary(
     requires_capability: str | None = None,
     idempotent: bool = False,
 ) -> Callable:
-    """Method decorator: marks an async method as a service endpoint.
 
-    Usage::
+    return method(
+        name, 
+        request_schema=request_schema,
+        response_schema=response_schema,
+        max_message_bytes=max_message_bytes,
+        requires_capability=requires_capability,
+        idempotent=idempotent,
+        mode=Mode.UNARY
+)
 
-        @method("DoThing", mode=Mode.UNARY, idempotent=True)
-        async def do_thing(self, call: ServerCall) -> None:
-            ...
-    """
-    _validate_method_name(name)
 
-    def decorator(fn: Callable) -> Callable:
-        fn._aegis_method_meta = {  # type: ignore[attr-defined]
-            "name": name,
-            "mode": Mode.UNARY,
-            "request_schema": request_schema,
-            "response_schema": response_schema,
-            "max_message_bytes": max_message_bytes,
-            "requires_capability": requires_capability,
-            "idempotent": idempotent,
-        }
-        return fn
+def unary_stream(
+    name: str,
+    *,
+    request_schema: str = "",
+    response_schema: str = "",
+    max_message_bytes: int | None = None,
+    requires_capability: str | None = None,
+    idempotent: bool = False,
+) -> Callable:
 
-    return decorator
+    return method(
+        name, 
+        request_schema=request_schema,
+        response_schema=response_schema,
+        max_message_bytes=max_message_bytes,
+        requires_capability=requires_capability,
+        idempotent=idempotent,
+        mode=Mode.SERVER_STREAM
+    )
+def stream_unary(
+    name: str,
+    *,
+    request_schema: str = "",
+    response_schema: str = "",
+    max_message_bytes: int | None = None,
+    requires_capability: str | None = None,
+    idempotent: bool = False,
+) -> Callable:
+
+    return method(
+        name, 
+        request_schema=request_schema,
+        response_schema=response_schema,
+        max_message_bytes=max_message_bytes,
+        requires_capability=requires_capability,
+        idempotent=idempotent,
+        mode=Mode.CLIENT_STREAM
+    )
+
+def datagram(
+    name: str,
+    *,
+    request_schema: str = "",
+    response_schema: str = "",
+    max_message_bytes: int | None = None,
+    requires_capability: str | None = None,
+    idempotent: bool = False,
+) -> Callable:
+    return method(
+        name, 
+        request_schema=request_schema,
+        response_schema=response_schema,
+        max_message_bytes=max_message_bytes,
+        requires_capability=requires_capability,
+        idempotent=idempotent,
+        mode=Mode.DATAGRAM
+)
 
 
 def _build_service_def(instance: object) -> ServiceDef:

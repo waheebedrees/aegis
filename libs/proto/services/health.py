@@ -9,10 +9,8 @@ from __future__ import annotations
 import asyncio
 import enum
 from typing import Any
-
-from libs.proto.channel.hello import Mode
 from libs.proto.errors import ChannelError
-from libs.proto.registry import method, service
+from libs.proto.registry import unary_stream, service, unary_unary
 
 __all__ = ["HealthService", "HealthStatus"]
 
@@ -61,7 +59,7 @@ class HealthService:
 
     # ── RPC handlers ────────────────────────────────────────────────
 
-    @method("Check", mode=Mode.UNARY)
+    @unary_unary("Check")
     async def check(self, call: Any) -> None:
         """Return the current health status of a service (or node)."""
         req = await call.recv()
@@ -72,7 +70,7 @@ class HealthService:
             end=True,
         )
 
-    @method("Watch", mode=Mode.SERVER_STREAM)
+    @unary_stream("Watch")
     async def watch(self, call: Any) -> None:
         """Stream health status changes until the client disconnects."""
         req = await call.recv()

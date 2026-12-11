@@ -12,6 +12,7 @@ decode(encode(x)) == x and encode(decode(b)) == b for every accepted b.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import enum
 import struct
 import unicodedata
@@ -677,7 +678,7 @@ def _selftest() -> None:
     fails(lambda: Item(OPTIONAL_TAG_BIT, Type.INTEGER, 1), "bare optional bit")
     fails(lambda: encode(Item.i32(1, 1 << 31)), "int32 overflow")
     fails(lambda: encode(Item.enum(1, -1)), "negative enum")
-    fails(lambda: encode(Item.boolean(1, 1)), "int as bool")
+    fails(lambda: encode(Item.boolean(1, 1)), "int as bool") # type: ignore
     fails(lambda: encode(Item.i32(1, True)), "bool as int")
     fails(lambda: encode(Item.text(1, "a\x00b")), "NUL in text")
     fails(lambda: encode(Item.text(1, "e\u0301")), "non-NFC text")
