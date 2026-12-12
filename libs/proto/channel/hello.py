@@ -9,7 +9,7 @@ from enum import IntEnum, StrEnum
 from libs.proto.channel.headers import HeaderRegistry, HeaderSpec, HeaderScope
 from libs.proto.channel.tlv import TLVEntry
 from libs.proto.errors import ProtocolError, Status, malformed
-
+from libs.proto.types import Mode
 __all__ = [
     "HELLO_REGISTRY",
     "MAX_HELLO_BYTES",
@@ -22,29 +22,6 @@ _U32 = struct.Struct(">I")
 
 MAX_HELLO_BYTES = 3584
 
-
-class Mode(IntEnum):
-    UNARY = 1
-    CLIENT_STREAM = 2
-    SERVER_STREAM = 3
-    BIDI = 4
-    DATAGRAM = 5
-
-    @property
-    def has_response_data(self) -> bool:
-        """DATAGRAM acceptors send a terminal but never DATA."""
-        return self is not Mode.DATAGRAM
-
-    @property
-    def request_is_replayable(self) -> bool:
-        """The full request exists before the reply starts: UNARY, CLIENT_STREAM."""
-        return self in (Mode.UNARY, Mode.CLIENT_STREAM)
-
-
-class Idempotency(StrEnum):
-    NONE = "NONE"  # re-execution may duplicate effects
-    IDEMPOTENT = "IDEMPOTENT"  # inherently safe to re-execute
-    KEYED = "KEYED"  # server deduplicates on IDEMPOTENCY_KEY
 
 
 class HelloTag(IntEnum):
