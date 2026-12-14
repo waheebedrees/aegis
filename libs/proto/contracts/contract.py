@@ -97,17 +97,17 @@ class AuthSpec:
     def __post_init__(self) -> None:
         if not isinstance(self.kind, AuthKind):
             raise SchemaError(f"AuthSpec.kind must be AuthKind, got {self.kind!r}")
-        if self.kind is AuthKind.CAPABILITY:
+        if self.kind in (AuthKind.CAPABILITY, AuthKind.CAPCHAIN):
             if not self.capability:
-                raise SchemaError("AuthKind.CAPABILITY requires a non-empty capability name")
+                raise SchemaError(f"AuthKind.{self.kind.name} requires a non-empty capability name")
             _check_scope(self.capability)
         elif self.capability is not None:
-            raise SchemaError("AuthSpec.capability is only valid when kind=AuthKind.CAPABILITY")
+            raise SchemaError("AuthSpec.capability is only valid for CAPABILITY or CAPCHAIN")
         if not isinstance(self.require_pop, bool) or not isinstance(self.forbid_root_issuers, bool):
-            raise SchemaError("require_pop and forbid_root must be bool")
-        if self.require_pop and self.kind is not AuthKind.CAPABILITY:
-            raise SchemaError("require_pop requires kind=AuthKind.CAPABILITY")
-
+            raise SchemaError("require_pop and forbid_root_issuers must be bool")
+        if self.require_pop and self.kind not in (AuthKind.CAPABILITY, AuthKind.CAPCHAIN):
+            raise SchemaError("require_pop requires kind in (CAPABILITY, CAPCHAIN)")
+        
     def to_item(self, *, tag: MetaTag = MetaTag.AUTH_SPEC) -> Item:
         ch: list[Item] = [Item.enum(MetaTag.AUTH_KIND, int(self.kind))]
         if self.capability is not None:

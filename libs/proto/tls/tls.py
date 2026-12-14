@@ -43,7 +43,6 @@ __all__ = [
     "TlsConnection",
     "TlsPolicy",
     "cert_validity",
-    "split_exporter",
 ]
 
 
@@ -119,26 +118,6 @@ def cert_validity(cert: x509.Certificate) -> tuple[float, float]:
         nb = cert.not_valid_before.replace(tzinfo=UTC)
         na = cert.not_valid_after.replace(tzinfo=UTC)
     return nb.timestamp(), na.timestamp()
-
-
-def split_exporter(raw_exporter: bytes, *, alpn: str = ALPN) -> SessionSecrets:
-    """HKDF-style split of the raw 32-byte exporter into three secrets.
-    One-way domain separation: recording channel_binding in PoPs or audit logs
-    reveals nothing about either stream secret, and the two directions are
-    independent so chunks cannot be reflected.
-    this method Deprecated so we keep if as references
-    """
-    if not isinstance(raw_exporter, (bytes, bytearray)) or len(raw_exporter) != EXPORTER_LENGTH:
-        raise TLSSetupError("raw exporter must be exactly 32 bytes")
-    if not isinstance(alpn, str) or not alpn.isascii() or not alpn:
-        raise TLSSetupError("alpn must be a non-empty ASCII string")
-    salt = b"aegis-exporter-root-v4:" + alpn.encode("ascii")
-    prk = hmac.new(salt, bytes(raw_exporter), hashlib.sha256).digest()
-    return SessionSecrets(
-        channel_binding=hmac.new(prk, b"aegis-cb-v4\x01", hashlib.sha256).digest(),
-        stream_ikm_c2s=hmac.new(prk, b"aegis-stream-c2s-v4\x02", hashlib.sha256).digest(),
-        stream_ikm_s2c=hmac.new(prk, b"aegis-stream-s2c-v4\x03", hashlib.sha256).digest(),
-    )
 
 
 def _derive_session_secrets(

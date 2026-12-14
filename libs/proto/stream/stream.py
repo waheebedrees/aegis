@@ -390,49 +390,6 @@ class Stream:
             out.extend(d)
         return bytes(out)
 
-    async def recv(
-        self,
-        *,
-        timeout: float | None = None,
-    ) -> bytes | None:
-        """Next verified chunk; None once the peer FINs and the buffer drains."""
-
-        async with self._recv_lock:
-            if timeout is None:
-                head = await self._next_chunk()
-            else:
-                try:
-                    async with asyncio.timeout(timeout):
-                        head = await self._next_chunk()
-                except asyncio.TimeoutError:
-                    raise StreamError("RECV_TIMEOUT", str(self.stream_id)) from None
-
-            if head is None:
-                return None
-
-            seq, data, fin, mac = head
-            try:
-                self._signer.verify(self._stream_id, seq, fin, data, mac)
-            except BaseException as exc:
-                self._host.reset(self, Status.UNAUTHENTICATED, "verify_failed", notify=True)
-                if isinstance(exc, StreamError):
-                    raise StreamError("VERIFY_FAILED", exc.code) from None
-                if isinstance(exc, Exception):
-                    raise StreamError(
-                        "VERIFY_FAILED",
-                        type(exc).__name__,
-                    ) from None
-                raise
-
-            # ── commit point ──
-            if self._reset_status is None:
-                self._recv_buffered -= len(data)
-            self._touched = time.monotonic()
-            self._host.grant_window(self, len(data))
-            self._host.on_progress(self)
-            if fin and data == b"":
-                data = None
-            return data
 
     async def _await_credit(self, n: int) -> None:
         while self._send_sent - self._send_granted + n > self._peer_window:
@@ -493,25 +450,6 @@ class Stream:
             notify=True,
         )
 
-    def deliver(self, chunk: StreamChunk) -> None:
-        if self._remote_fin:
-            raise ProtocolViolation("DATA_AFTER_FIN", str(self._stream_id))
-        if chunk.seq != self._recv_seq:
-            raise ProtocolViolation("SEQ", f"{chunk.seq} != {self._recv_seq}")
-        if self._recv_buffered + len(chunk.data) > self._window:
-            raise ProtocolViolation(
-                "FLOW_CONTROL", str(self._stream_id), status=Status.RESOURCE_EXHAUSTED
-            )
-        self._recv_seq += 1
-        self._recv_buffered += len(chunk.data)
-        self._buf.append((chunk.seq, chunk.data, chunk.fin, chunk.mac))
-        self._remote_fin = chunk.fin
-        self._touched = time.monotonic()
-        self._recv_ev.set()
-        # fix #5 — peer may have FINed and buffer is now empty; if we
-        # already FINed the stream is done and must be retired here,
-        # not only on the next user-initiated send/recv.
-        self._host.on_progress(self)
 
     def apply_credit(self, credits: int) -> None:
         if self._send_granted + credits > self._send_sent:

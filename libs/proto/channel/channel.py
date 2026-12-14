@@ -36,9 +36,11 @@ Three independent deadlines are co-ordinated by ``_resolve_timeout``:
   * **Channel deadline** — absolute monotonic deadline for the whole
     channel (from ``hello.deadline_ms`` or the ``deadline_at`` parameter).
     When it expires the channel terminates gracefully.
-  * **Caller timeout** — per-operation deadline (``timeout=`` keyword).
-    For *reads* it is recoverable: the channel stays usable.
-    For *writes* it is terminal: bytes may already be on the wire.
+  * Caller timeouts are enforced by the transport (``timeout=``), never
+    by wrapping operations in ``asyncio.timeout``/``wait_for``.  External
+    cancellation of a task blocked in a raw read is terminal, since the
+    frame boundary state is unknown.
+
   * **FIN deadline** — bounded wait for the transport FIN that must
     follow a terminal envelope (``terminal_fin_timeout``).
 
@@ -48,8 +50,6 @@ deadlines.  Timeout classification is **status-based**, never
 
 Cancellation model
 ──────────────────
-  * Cancelling a **read** is recoverable: no bytes were written, the
-    wire state is unambiguous, and the channel stays usable.
   * Cancelling a **write** is terminal: bytes may already be on the
     wire.  The channel fails closed with a hard reset.
   * Cancelling a **control handler** is terminal: the frame was
