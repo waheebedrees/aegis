@@ -326,8 +326,9 @@ def _pars_link(r: _Reader):
         raise _malformed("validity")
 
     jti = r.take(JTI_LEN)
-    kinds = _read_sorted(r, lambda: r.ascii(_check_kind), MAX_KIND_LEN, "kinds")
-    methods = _read_sorted(r, lambda: r.ascii(_check_method), MAX_METHODS_LEN, "methods")
+    kinds   = _read_sorted(r, lambda: r.ascii(_check_kind),   MAX_KIND,    "kinds")
+    methods = _read_sorted(r, lambda: r.ascii(_check_method), MAX_METHODS, "methods")
+
     if ANY_METHOD in methods and len(methods) != 1:
         raise _malformed("wildcard method")
 
@@ -378,10 +379,8 @@ def _check_attenuation(parent: Link, child: Link):
 
     if child.modes & ~parent.modes:
         raise AuthzError("CHAIN_SCOPE", "modes")
-
-    if child.not_before < parent.not_before or child.not_after < parent.not_after:
+    if child.not_before < parent.not_before or child.not_after > parent.not_after:
         raise AuthzError("CHAIN_VALIDITY")
-
 
 def _check_scope(link: Link, kind: str, method: str, mode: int):
     if kind not in link.kinds:
@@ -423,7 +422,7 @@ def _pop_transcript(
             channel_binding,
             len(kb).to_bytes(1, "big"),
             kb,
-            bytes((int(presenter))),
+            bytes((int(presenter,))),
             seq.to_bytes(8, "big"),
             hashlib.sha256(hello_raw).digest(),
             hashlib.sha256(token).digest(),

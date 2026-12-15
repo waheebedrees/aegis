@@ -91,6 +91,11 @@ class ChannelHello:
     initial_credit: int = 0
     extensions: tuple[TLVEntry, ...] = ()
 
+
+    @property
+    def credit_enabled(self):
+        return self.initial_credit > 0
+    
     def __post_init__(self) -> None:
         if not isinstance(self.mode, Mode):
             raise malformed("mode")

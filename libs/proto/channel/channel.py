@@ -423,10 +423,9 @@ def _handle_data(proto: ChannelProtocol, env: Envelope) -> ProtocolEvent:
                 Status.MALFORMED,
                 f"{proto.hello.mode.name} allows {side.limit} recv(s)",
             )
-        if proto.credit_enabled and proto.recv_credit <= 0:
+        if proto.credit_enabled and proto.recv_credit <= 0 and not proto.send_side.ended:
             raise ProtocolError(
-                Status.MALFORMED,
-                "peer sent DATA without message credit",
+                Status.MALFORMED, "peer sent DATA without message credit",
             )
     message = proto.reassembler.feed(env)
     if message is None:
@@ -549,13 +548,12 @@ class ChannelProtocol:
         self.max_send_chunk = max_send_chunk
         self.policy: ChannelPolicy = OPEN_POLICY if policy is None else policy
 
-        credit_enabled: bool = hello.initial_credit > 0
         eff_chunk = (
             config.max_chunk_bytes
             if max_send_chunk is None
             else min(config.max_chunk_bytes, max_send_chunk)
         )
-        self.credit_enabled = credit_enabled
+        self.credit_enabled = hello. credit_enabled
 
         limits = limits_for(hello.mode, role)
         self.send_side = SendSide(limit=limits.send_limit)
@@ -587,8 +585,8 @@ class ChannelProtocol:
         self.control_streak: int = 0
 
         # Credit flow control.
-        self.send_credit: int = hello.initial_credit if credit_enabled else 0
-        self.recv_credit: int = hello.initial_credit if credit_enabled else 0
+        self.send_credit: int = hello.initial_credit if self.credit_enabled else 0
+        self.recv_credit: int = hello.initial_credit if self.credit_enabled else 0
 
         self._inbound_handlers: dict[MsgType, InboundHandler] = {
             MsgType.DATA: _handle_data,
@@ -1077,13 +1075,6 @@ class Channel:
             policy=policy
         )
 
-    # ── State properties ───────────────────────────────────────────────────
-
-    @property
-    def protocol(self) -> ChannelProtocol:
-        """The underlying sans-I/O protocol state machine."""
-        return self._proto
-
     @property
     def stream(self) -> ByteStream:
         return self._stream
@@ -1103,7 +1094,11 @@ class Channel:
     @property
     def role(self) -> Role:
         return self._proto.role
-
+    
+    @property
+    def is_server(self):
+        return self.role is Role.ACCEPTOR
+    
     @property
     def peer_id(self) -> str:
         return _peer_id_of(self._stream)
@@ -1126,6 +1121,11 @@ class Channel:
         return dict(self._proto.peer_trailers)
 
     @property
+    def terminal_error(self) -> ChannelError | None:
+        """Sticky terminal error once the channel has terminated, else ``None``."""
+        return self._terminal_error
+
+    @property
     def terminated(self) -> bool:
         """True once a terminal error has been recorded.
 
@@ -1134,7 +1134,7 @@ class Channel:
         may be terminating gracefully in the background.
         """
         return self._terminal_error is not None
-
+    
     # ── Send-side state ────────────────────────────────────────────────────
 
     @property
@@ -1581,6 +1581,34 @@ class Channel:
             graceful=Status.CANCELLED if graceful else None,
             stream_reason=reason,
         )
+
+    async def wait_terminated(self, *, timeout: float | None = None) -> ChannelError:
+        """Wait until the channel enters a terminal state and return its error.
+
+        If *timeout* is provided, raises ``ProtocolError(Status.DEADLINE_EXCEEDED, ...)``
+        when the caller timeout expires before termination.
+        """
+        validate_timeout(timeout)
+        if self._terminal_error is not None:
+            return self._terminal_error
+
+        caller_dl = _to_timeout(timeout)
+        while self._terminal_error is None:
+            rem = None if caller_dl is None else caller_dl - time.monotonic()
+            if rem is not None and rem <= 0:
+                raise ProtocolError(Status.DEADLINE_EXCEEDED, "operation deadline exceeded")
+            self._terminated.clear()
+            if self._terminal_error is not None:
+                return self._terminal_error
+            try:
+                async with asyncio.timeout(rem):
+                    await self._terminated.wait()
+            except TimeoutError:
+                raise ProtocolError(
+                    Status.DEADLINE_EXCEEDED, "operation deadline exceeded"
+                ) from None
+
+        return self._terminal_error
 
     async def aclose(self) -> None:
         """Close the channel: ``end()`` if needed, then drain the recv side.
@@ -2060,39 +2088,6 @@ class Channel:
             if raw is None:
                 return True
 
-
-    @property
-    def terminal_error(self) -> ChannelError | None:
-        """Sticky terminal error once the channel has terminated, else ``None``."""
-        return self._terminal_error
-
-    async def wait_terminated(self, *, timeout: float | None = None) -> ChannelError:
-        """Wait until the channel enters a terminal state and return its error.
-
-        If *timeout* is provided, raises ``ProtocolError(Status.DEADLINE_EXCEEDED, ...)``
-        when the caller timeout expires before termination.
-        """
-        validate_timeout(timeout)
-        if self._terminal_error is not None:
-            return self._terminal_error
-
-        caller_dl = _to_timeout(timeout)
-        while self._terminal_error is None:
-            rem = None if caller_dl is None else caller_dl - time.monotonic()
-            if rem is not None and rem <= 0:
-                raise ProtocolError(Status.DEADLINE_EXCEEDED, "operation deadline exceeded")
-            self._terminated.clear()
-            if self._terminal_error is not None:
-                return self._terminal_error
-            try:
-                async with asyncio.timeout(rem):
-                    await self._terminated.wait()
-            except TimeoutError:
-                raise ProtocolError(
-                    Status.DEADLINE_EXCEEDED, "operation deadline exceeded"
-                ) from None
-
-        return self._terminal_error
 
 
 
