@@ -6,6 +6,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from libs.proto.net import Listener, ListenerConfig, Dialer
 from config.governance import load_node_config
 from libs.proto.contracts.contract import AuthSpec, MethodContract
 from libs.proto.contracts.ttlv_schema import Int32, TTLVStruct, field
