@@ -67,6 +67,10 @@ class MeshClient:
             await self._pool.close()
             self._pool = None
 
+    def on_svid_rotated(self, _snap: Any = None) -> None:
+        if self._pool is not None:
+            self._pool.rotate()
+
     def _get_pool(self) -> SessionPool:
         if self._pool is None:
             self._pool = SessionPool(Dialer(self._spec, self._dialer_config))

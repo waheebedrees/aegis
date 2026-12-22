@@ -8,6 +8,8 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 
+import logging
+
 from libs.proto.errors import RemoteError, Status, StreamError, TransportError
 from libs.proto.net import Dialer
 from libs.proto.rpc.errors import CallError
@@ -35,7 +37,7 @@ _BREAKER_TRIP_STATUSES = frozenset({
     Status.UNAVAILABLE,
     Status.DEADLINE_EXCEEDED,
 })
-
+log = logging.getLogger(__name__)
 
 class CircuitState(enum.Enum):
     CLOSED = "closed"
@@ -185,47 +187,106 @@ class RetryPolicy:
         return max(jittered, floor_s)
 
 
+
 class SessionPool:
-    """Singleflight L4 Session pool keyed by target."""
+    """One active session per target; replaced sessions drain, then close."""
+
+    REPLACE_BEFORE_S = 20.0   # must be > skew and < half the SVID TTL
+    REFRESH_RETRY_S = 5.0
+    REFRESH_TIMEOUT_S = 3.0
+    DRAIN_GRACE_S = 1.0
 
     def __init__(self, dialer: Dialer) -> None:
         self._dialer = dialer
         self._sessions: dict[str, Session] = {}
+        self._session_gen: dict[str, int] = {}
+        self._next_refresh: dict[str, float] = {}
         self._locks: dict[str, asyncio.Lock] = {}
+        self._drains: set[asyncio.Task[None]] = set()
+        self._generation = 0
         self._closed = False
 
-    def _lock_for(self, target: str) -> asyncio.Lock:
-        lock = self._locks.get(target)
-        if lock is None:
-            lock = asyncio.Lock()
-            self._locks[target] = lock
-        return lock
+    def rotate(self) -> None:
+        """Our SVID changed: replace each session on its next call."""
+        self._generation += 1
 
-    async def acquire(self, target: str, *, timeout: float | None = None) -> Session:
+    def _lock_for(self, target: str) -> asyncio.Lock:
+        return self._locks.setdefault(target, asyncio.Lock())
+
+    def _check_open(self) -> None:
         if self._closed:
             raise CallError(Status.FAILED_PRECONDITION, "session pool is closed")
-        existing = self._sessions.get(target)
-        if existing is not None and not existing.closed:
-            return existing
 
-        async with self._lock_for(target):
+    @staticmethod
+    def _usable(s: Session | None) -> bool:
+        return s is not None and not s.closed and not s.stopping
+
+    def _stale(self, target: str, s: Session) -> bool:
+        if time.monotonic() < self._next_refresh.get(target, 0.0):
+            return False
+        return (
+            self._session_gen.get(target) != self._generation
+            or time.time() >= s.not_after - self.REPLACE_BEFORE_S
+        )
+
+    async def acquire(self, target: str, *, timeout: float | None = None) -> Session:
+        self._check_open()
+        lock = self._lock_for(target)
+        old = self._sessions.get(target)
+        # While one caller dials the replacement, others keep using the old one.
+        if self._usable(old) and (lock.locked() or not self._stale(target, old)):
+            return old
+
+        async with lock:
+            self._check_open()
+            old = self._sessions.get(target)
+            old_ok = self._usable(old)
+            if old_ok and not self._stale(target, old):
+                return old
+
+            gen = self._generation
+            self._next_refresh[target] = time.monotonic() + self.REFRESH_RETRY_S
+            if old_ok:
+                timeout = min(timeout or self.REFRESH_TIMEOUT_S, self.REFRESH_TIMEOUT_S)
+            try:
+                fresh = await self._dialer.dial(target, timeout=timeout)
+            except Exception as exc:
+                if self._usable(old):
+                    log.warning("refresh failed target=%s, keeping old: %s", target, exc)
+                    return old
+                raise
+
             if self._closed:
-                raise CallError(Status.FAILED_PRECONDITION, "session pool is closed")
-            existing = self._sessions.get(target)
-            if existing is not None and not existing.closed:
-                return existing
-            session = await self._dialer.dial(target, timeout=timeout)
-            self._sessions[target] = session
-            return session
+                await fresh.close("pool_closed")
+                self._check_open()
+
+            self._sessions[target] = fresh
+            self._session_gen[target] = gen
+            if self._usable(old):
+                log.info("session replaced target=%s draining=%d", target, old.active_streams)
+                task = asyncio.create_task(self._drain(old))
+                self._drains.add(task)
+                task.add_done_callback(self._drains.discard)
+            return fresh
+
+    async def _drain(self, old: Session) -> None:
+        # Grace covers callers that acquired `old` but haven't opened a stream yet.
+        await asyncio.sleep(self.DRAIN_GRACE_S)
+        while not old.stopping and old.active_streams > 0:
+            await asyncio.sleep(0.05)
+        if not old.stopping:
+            await old.close("rotated")
 
     def invalidate(self, target: str, session: Session | None = None) -> None:
         current = self._sessions.get(target)
-        if current is None:
+        if current is None or (session is not None and current is not session):
             return
-        if session is None or current is session:
+        if not self._usable(current):   # never evict a healthy replacement
             self._sessions.pop(target, None)
 
     async def close(self) -> None:
         self._closed = True
+        for task in list(self._drains):
+            task.cancel()
         self._sessions.clear()
         await self._dialer.close()
