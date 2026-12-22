@@ -45,6 +45,8 @@ def _spec() -> _Spec:
 
 
 
+
+
 async def main() -> None:
     boot = await bootstrap(watch=True)
     log.info("orchestrator identity: %s", boot.spiffe_id)
@@ -57,6 +59,7 @@ async def main() -> None:
         spec,
         dialer_config=DialerConfig(ssl_context=boot.ssl.client),
     )
+    boot.identity.subscribe(client.on_svid_rotated)
 
     # Give worker time to open its listener
     await asyncio.sleep(3.0)

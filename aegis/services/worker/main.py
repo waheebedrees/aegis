@@ -47,6 +47,8 @@ class WorkerService:
 
 
 
+
+
 def _spec() -> _Spec:
     return _Spec(
         spiffe_id="spiffe://spire.lab.acme/worker",
@@ -61,6 +63,7 @@ def _spec() -> _Spec:
             ),
         },
     )
+
 
 
 
