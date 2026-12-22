@@ -1054,6 +1054,12 @@ class Channel:
                 with contextlib.suppress(Exception):
                     stream.cancel("unauthenticated")
                 raise err from None
+            
+            except asyncio.CancelledError:
+                with contextlib.suppress(Exception): 
+                    stream.cancel("cancelled")
+                raise
+
             creds = ChannelCredentials(
                 peer_id=creds.peer_id,
                 channel_binding=creds.channel_binding,
@@ -1216,11 +1222,11 @@ class Channel:
         return self._proto.recv_side
 
     @property
-    def _remote_error(self) -> RemoteError | None:
+    def remote_error(self) -> RemoteError | None:
         return self._proto.remote_error
 
     @property
-    def _config(self) -> ChannelConfig:
+    def config(self) -> ChannelConfig:
         return self._proto.config
 
     # ── Utilities ──────────────────────────────────────────────────────────
@@ -1234,7 +1240,17 @@ class Channel:
         if self._deadline is None:
             return None
         return max(0.0, self._deadline - time.monotonic())
-
+    
+    def tighten_deadline(self, deadline_at: float) -> None:
+        """Tighten the channel's monotonic deadline (never extends it)."""
+        if (
+            isinstance(deadline_at, bool)
+            or not isinstance(deadline_at, (int, float))
+            or not math.isfinite(deadline_at)
+        ):
+            raise ValueError("deadline_at must be a finite float")
+        if self._deadline is None or deadline_at < self._deadline:
+            self._deadline = float(deadline_at)
     # ═══════════════════════════════════════════════════════════════════════
     # Send operations
     # ═══════════════════════════════════════════════════════════════════════
@@ -1619,7 +1635,7 @@ class Channel:
         if self.send_closed and self.recv_closed:
             return
         try:
-            async with asyncio.timeout(self._config.terminal_fin_timeout):
+            async with asyncio.timeout(self.config.terminal_fin_timeout):
                 if not self.send_closed:
                     await self.end(status=Status.OK)
                 while not self.recv_closed:

@@ -10,6 +10,7 @@ from libs.proto.channel._common import (
     CredentialFactory,
     CredentialAuthenticator,
     extract_credentials,
+    ChannelPolicy,
     EOF,
     validate_timeout,
 )
@@ -60,7 +61,7 @@ from libs.proto.channel.channel import (
     open_channel,
 )
 from libs.proto.channel.config import ChannelConfig
-from libs.proto.channel.limits import Limits, limits_for
+from libs.proto.channel.limits import Limits, limits_for, Role
 
 __all__ = [
     "DEFAULT_MAX_FRAGMENTS",
@@ -71,6 +72,7 @@ __all__ = [
     "MAX_HELLO_BYTES",
     "MESSAGE_REGISTRY",
     "TLV_CRITICAL",
+    "ChannelPolicy",
     "ByteStream",
     # channel
     "Channel",
@@ -102,6 +104,7 @@ __all__ = [
     "make_tlv",
     "open_channel",
     "EOF",
+    "Role",
     "Limits",
     "limits_for",
     "ChannelCredentials",
