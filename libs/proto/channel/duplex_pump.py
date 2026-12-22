@@ -11,9 +11,12 @@ from dataclasses import dataclass
 from typing import Any
 import inspect
 
-from libs.proto.authz.capability import present
-from libs.proto.authz.channel_authz import ChannelAuthorizer, enforce_expiry, refresh_capability, Presenter, Purpose
-from libs.proto.channel._common import (
+
+from libs.proto.channel.channel import _hello_deadline, _run_maybe_async
+from libs.proto.errors import Status , ProtocolError, ChannelError , to_channel_error, StreamError
+from libs.proto.channel import (
+    Envelope, MsgType,ControlFrame, encode_envelope, make_end_headers,
+    ChannelHello, ChannelConfig,Role, TLVEntry, Channel,
     EOF,
     ByteStream,
     ChannelCredentials,
@@ -24,19 +27,13 @@ from libs.proto.channel._common import (
     extract_credentials,
     validate_timeout,
 )
-from libs.proto.channel.channel import Channel, _hello_deadline, _run_maybe_async
-from libs.proto.channel.config import ChannelConfig
-from libs.proto.channel.envelope import Envelope, MsgType,ControlFrame, encode_envelope, make_end_headers, make_control_headers
-from libs.proto.channel.hello import ChannelHello
-from libs.proto.channel.limits import Role
-from libs.proto.channel.tlv import TLVEntry
-from libs.proto.errors import ChannelError, ProtocolError, Status, StreamError, to_channel_error
-from libs.proto.stream.session import Session
 
-from libs.proto.authz.capability import CapabilityKey, CapabilityVerifier, Grant
+from libs.proto.stream.session import Session
+from libs.proto.authz.capability import CapabilityKey, CapabilityVerifier, Grant, present
 from libs.proto.authz.channel_authz import (
     accept_authorized_channel,
     enforce_expiry,
+    ChannelAuthorizer,
     open_authorized_channel,
     refresh_capability,
 )
@@ -227,19 +224,13 @@ async def accept_server_channel(
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-class DuplexPump(Channel):
+class DuplexPump:
     def __init__(
         self,
-        stream: ByteStream,
-        hello: ChannelHello,
+        channel: Channel,
+
         *,
-        role: Role,
-        config: ChannelConfig | None = None,
-        authenticator: CredentialAuthenticator | None = None,
-        credentials: ChannelCredentials | None = None,
-        deadline_at: float | None = None,
-        on_control: ControlHandler | None = None,
-        policy: ChannelPolicy | None = None,
+        grant_ready: asyncio.Event | None = None,
         credit_mode: CreditMode = CreditMode.AUTO,
         credit_watermark: int | None = None,
         inbound_capacity: int = 5,
@@ -248,29 +239,9 @@ class DuplexPump(Channel):
         local_creds: LocalCredentials | None = None,
         peer_verify: PeerVerification | None = None,
     ) -> None:
-        self._grant_ready = (
-            asyncio.Event()
-            if (role is Role.INITIATOR and peer_verify is not None)
-            else None
-        )
-        effective_on_control = (
-            make_control_hook(on_control, self._grant_ready)
-            if (local_creds is not None or peer_verify is not None)
-            else on_control
-        )
-
-        super().__init__(
-            stream,
-            hello,
-            role=role,
-            config=config,
-            authenticator=authenticator,
-            credentials=credentials,
-            deadline_at=deadline_at,
-            on_control=effective_on_control,
-            policy=policy,
-        )
-
+        self._ch = channel        
+        self._grant_ready = grant_ready
+        hello  = channel.hello
         if hello.credit_enabled:
             initial = hello.initial_credit
             if credit_watermark is None:
@@ -303,8 +274,7 @@ class DuplexPump(Channel):
         self._reader_task = loop.create_task(self._reader(), name=f"{self.role.value}-pump-reader")
         self._writer_task = loop.create_task(self._writer(), name=f"{self.role.value}-pump-writer")
         self._tasks: list[asyncio.Task[None]] = [self._reader_task, self._writer_task]
-
-        if self.credit_enabled:
+        if self.hello.credit_enabled:
             self._tasks.append(
                 loop.create_task(self._credit(), name=f"{self.role.value}-pump-credit")
             )
@@ -323,8 +293,109 @@ class DuplexPump(Channel):
                 )
             )
 
-    # ── Authorized Client & Server Constructors ────────────────────────────
+    @property
+    def role(self):
+        return self._ch.role
 
+    @property
+    def hello(self):
+        return self._ch.hello
+
+    @property
+    def is_server(self):
+        return self.role is Role.ACCEPTOR
+    
+    @property
+    def peer_id(self) -> str:
+        return self._ch.peer_id
+
+    @property
+    def kind(self) -> str:
+        return self._ch._stream.kind
+
+    @property
+    def deadline(self) -> float | None:
+        """Absolute ``monotonic()`` deadline, or ``None`` if unlimited."""
+        return self._ch._deadline
+
+    @property
+    def credentials(self) -> ChannelCredentials:
+        return self._ch._credentials
+
+    @property
+    def peer_trailers(self) -> dict[int, bytes]:
+        return dict(self._ch.peer_trailers)
+
+    @property
+    def terminal_error(self) -> ChannelError | None:
+        """Sticky terminal error once the channel has terminated, else ``None``."""
+        return self._ch.terminal_error
+
+    @property
+    def terminated(self) -> bool:
+        """True once a terminal error has been recorded.
+
+        The channel is unusable; all further operations raise the
+        stored error.  Note that *terminated* ≠ *closed*: a channel
+        may be terminating gracefully in the background.
+        """
+        return self._ch.terminal_error is not None
+    
+    # ── Send-side state ────────────────────────────────────────────────────
+
+
+    @property
+    def send_closed(self) -> bool:
+        return self._ch.send_side.closed
+
+    @property
+    def send_count(self) -> int:
+        return self._ch.send_side.count
+
+    @property
+    def send_limit(self) -> int | None:
+        return self._ch.send_side.limit
+
+
+
+    @property
+    def recv_closed(self) -> bool:
+        return self._ch.recv_side.closed
+
+    @property
+    def recv_count(self) -> int:
+        return self._ch.recv_side.count
+
+    @property
+    def recv_limit(self) -> int | None:
+        return self._ch.recv_side.limit
+
+
+
+    @property
+    def peer_draining(self) -> bool:
+        return self._ch.peer_draining
+
+    @property
+    def peer_drain_reason(self) -> str:
+        return self._ch.peer_drain_reason
+
+    # ── Internal state accessors (used by tests and sub-classes) ───────────
+
+
+    @property
+    def send_side(self) :
+        return self._ch.send_side
+
+    @property
+    def recv_side(self):
+        return self._ch.recv_side
+
+    @property
+    def remote_error(self):
+        return self._ch.remote_error
+
+    # ── Authorized Client & Server Constructors ────────────────────────────
     @classmethod
     async def open_client(
         cls,
@@ -343,7 +414,13 @@ class DuplexPump(Channel):
         outbound_capacity: int = 5,
         close_timeout: float = 5.0,
     ) -> DuplexPump:
-        """Client (Initiator): Open stream with initial capability + PoP and start DuplexPump."""
+        """Client (Initiator): Open stream with initial capability + PoP, wrap in pump.
+
+        The pump's ``_reader``/``_writer`` tasks own the underlying Channel from
+        this point on — external callers can only reach the pump API (send_bytes,
+        recv_bytes, close_send, release_credit). The raw ``send``/``recv_message``
+        /``grant_credit`` are not reachable from the pump.
+        """
         cfg = config or ChannelConfig()
         deadline = _hello_deadline(hello)
         raw_hello = hello.encode(registry=cfg.hello_registry)
@@ -357,7 +434,6 @@ class DuplexPump(Channel):
             hello_raw=raw_hello,
             method=hello.method,
             mode=int(hello.mode),
-            
         )
 
         rem = None if deadline is None else max(0.0, deadline - time.monotonic())
@@ -380,15 +456,32 @@ class DuplexPump(Channel):
             )
         )
 
-        return cls(
+        # INITIATOR role + peer_verify present → we wait for the server's seq=1
+        # grant on the control hook. The event is set by make_control_hook when a
+        # CONTROL frame carrying credential_token arrives.
+        grant_ready: asyncio.Event | None = (
+            asyncio.Event() if peer_verify is not None else None
+        )
+        effective_on_control = (
+            make_control_hook(on_control, grant_ready)
+            if (local_creds is not None or peer_verify is not None)
+            else on_control
+        )
+
+        ch = Channel(
             stream,
             hello,
             role=Role.INITIATOR,
             config=cfg,
             deadline_at=deadline,
             authenticator=authz,
-            on_control=on_control,
+            on_control=effective_on_control,
             policy=policy,
+        )
+
+        return cls(
+            channel=ch,
+            grant_ready=grant_ready,
             credit_mode=credit_mode,
             credit_watermark=credit_watermark,
             inbound_capacity=inbound_capacity,
@@ -415,7 +508,12 @@ class DuplexPump(Channel):
         outbound_capacity: int = 5,
         close_timeout: float = 5.0,
     ) -> DuplexPump:
-        """Server (Acceptor): Verify Client OPEN credentials, optionally send Server seq=1 grant."""
+        """Server (Acceptor): Verify Client OPEN credentials, wrap in pump, send seq=1 grant.
+
+        Error handling (verify failure, bad hello, bad credentials) happens *before*
+        any pump is constructed — the stream is reset with an ERROR envelope, no
+        pump objects leak.
+        """
         cfg = config or ChannelConfig()
         raw_hello = stream.open_payload
         if type(raw_hello) is not bytes or not raw_hello:
@@ -452,7 +550,9 @@ class DuplexPump(Channel):
                     MsgType.ERROR, headers=make_end_headers(err.status, err.detail)
                 )
                 await stream.send(
-                    encode_envelope(err_env, registry=cfg.registry), fin=True, timeout=1.0
+                    encode_envelope(err_env, registry=cfg.registry),
+                    fin=True,
+                    timeout=1.0,
                 )
             with contextlib.suppress(Exception):
                 stream.cancel("unauthenticated")
@@ -467,7 +567,16 @@ class DuplexPump(Channel):
             claims=claims,
         )
 
-        pump = cls(
+        # ACCEPTOR role: never waits for a server grant (we're the one sending it).
+        # The hook is still wrapped so that if the client subsequently sends a
+        # CONTROL with a credential_token, the user's on_control sees it.
+        effective_on_control = (
+            make_control_hook(on_control, None)
+            if (local_creds is not None or peer_verify is not None)
+            else on_control
+        )
+
+        ch = Channel(
             stream,
             hello,
             role=Role.ACCEPTOR,
@@ -475,8 +584,13 @@ class DuplexPump(Channel):
             deadline_at=deadline_at,
             credentials=verified_creds,
             authenticator=authz,
-            on_control=on_control,
+            on_control=effective_on_control,
             policy=policy,
+        )
+
+        pump = cls(
+            channel=ch,
+            grant_ready=None,  # ACCEPTOR: no grant wait
             credit_mode=credit_mode,
             credit_watermark=credit_watermark,
             inbound_capacity=inbound_capacity,
@@ -486,25 +600,27 @@ class DuplexPump(Channel):
             peer_verify=peer_verify,
         )
 
-        # Present Server's initial seq=1 capability immediately if mutual auth is configured
+        # Present Server's initial seq=1 capability. Must go through the raw
+        # Channel — refresh_capability operates on the Channel interface, and the
+        # pump's send/control surface is intentionally not exposed.
         if local_creds is not None:
             try:
-                await refresh_capability(pump, local_creds.issue_chain(), local_creds.key)
+                await refresh_capability(ch, local_creds.issue_chain(), local_creds.key)
             except BaseException as exc:
                 await pump._fatal(exc, reason="server_cred_init_failed")
                 raise
 
         return pump
-
     # ── Background Credential Tasks ────────────────────────────────────────
 
     async def _cred_refresher(self, creds: LocalCredentials) -> None:
         try:
-            while not self.terminated and not self.send_closed and not self.send_side.halted:
+            while not self._ch.terminated and not self._ch.send_closed and not self.send_side.halted:
                 await asyncio.sleep(creds.refresh_every_s)
                 if self.terminated or self.send_closed or self.send_side.halted:
                     return
-                await refresh_capability(self, creds.issue_chain(), creds.key)
+                await refresh_capability(self._ch, creds.issue_chain(), creds.key)
+
         except asyncio.CancelledError:
             raise
         except ChannelError as exc:
@@ -525,17 +641,17 @@ class DuplexPump(Channel):
         try:
             if self.role is Role.INITIATOR and self._grant_ready is not None:
                 await wait_initial_grant(
-                    self, self._grant_ready, peer_verify.initial_grant_timeout_s
+                    self._ch, self._grant_ready, peer_verify.initial_grant_timeout_s
                 )
             if self.terminated or self.recv_closed:
                 return
 
             await enforce_expiry(
-                self, grace_s=peer_verify.grace_s, clock=peer_verify.clock
+                self._ch, grace_s=peer_verify.grace_s, clock=peer_verify.clock
             )
             # If enforce_expiry triggered termination, immediately wake queued readers/writers
-            if self._terminal_error is not None:
-                await self._fatal(self._terminal_error)
+            if self.terminal_error is not None:
+                await self._fatal(self.terminal_error)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -551,7 +667,7 @@ class DuplexPump(Channel):
     def _ensure_terminate(self) -> None:
         if self._pump__terminal_exc is not None:
             raise self._pump__terminal_exc
-        self._check_terminate()
+        self._ch._check_terminate()
 
     async def _stop_tasks(self) -> None:
         current = asyncio.current_task()
@@ -568,10 +684,10 @@ class DuplexPump(Channel):
                 item = await self._outbound.get()
                 if isinstance(item, _OutboundEnd):
                     if not self.send_closed:
-                        await self.end(Status.OK, trailers=item.trailers)
+                        await self._ch.end(Status.OK, trailers=item.trailers)
                     self._credit_wakeup.set()
                     return
-                await self.send(item.payload, headers=item.headers)
+                await self._ch.send(item.payload, headers=item.headers)
         except asyncio.QueueShutDown:
             return
         except asyncio.CancelledError:
@@ -582,7 +698,7 @@ class DuplexPump(Channel):
     async def _reader(self) -> None:
         try:
             while True:
-                msg = await self.recv_message()
+                msg = await self._ch.recv_message()
                 if msg is None:
                     self._inbound.shutdown()
                     return
@@ -600,7 +716,7 @@ class DuplexPump(Channel):
                 await self._credit_wakeup.wait()
                 self._credit_wakeup.clear()
                 if (
-                    self._terminal_error is not None
+                    self.terminal_error is not None
                     or self.recv_closed
                     or self.send_closed
                     or self.send_side.halted
@@ -612,7 +728,7 @@ class DuplexPump(Channel):
                     delta = self._pending_grant
                     self._pending_grant = 0
                     try:
-                        await self.grant_credit(delta)
+                        await self._ch.grant_credit(delta)
                     except ChannelError as exc:
                         if self.terminated or self.send_closed or self.recv_closed:
                             return
@@ -639,9 +755,9 @@ class DuplexPump(Channel):
             self._credit_wakeup.set()
             await self._stop_tasks()
         finally:
-            await self.wait_closed()
+            await self._ch.wait_closed()
             with contextlib.suppress(Exception):
-                await self.aclose()
+                await self._ch.aclose()
 
     async def recv_bytes(self, timeout: float | None = None) -> bytes | _EOF:
         validate_timeout(timeout)
@@ -655,7 +771,7 @@ class DuplexPump(Channel):
             self._ensure_terminate()
             return EOF
 
-        if self.credit_enabled:
+        if self._ch.credit_enabled:
             if self._credit_mode is CreditMode.AUTO:
                 self._schedule_credit(1)
             else:
@@ -707,7 +823,7 @@ class DuplexPump(Channel):
     def release_credit(self, count: int = 1) -> None:
         if type(count) is not int or count < 1:
             raise ValueError("count must be a positive int")
-        if not self.credit_enabled:
+        if not self._ch.credit_enabled:
             return
         if self._credit_mode is not CreditMode.MANUAL:
             raise ProtocolError(
@@ -725,7 +841,7 @@ class DuplexPump(Channel):
         
     def cancel(self, reason: str = "cancelled", *, graceful: bool = False) -> None:
         """Terminate and wake every blocked recv/send on the pump queues."""
-        super().cancel(reason, graceful=graceful)
+        self._ch.cancel(reason, graceful=graceful)
         # Shut down both queues so parked getters/setters observe termination.
         # shutdown() is idempotent and non-raising.
         self._inbound.shutdown(immediate=True)
@@ -744,7 +860,7 @@ class DuplexPump(Channel):
         if exc_type is not None:
             await self._fatal(reason="abort")
         else:
-            await self.aclose()
+            await self._ch.aclose()
             await self._shutdown()
 
     def __aiter__(self) -> AsyncIterator[bytes]:

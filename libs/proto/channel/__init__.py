@@ -12,6 +12,7 @@ from libs.proto.channel._common import (
     extract_credentials,
     ChannelPolicy,
     EOF,
+    _EOF,
     validate_timeout,
 )
 
@@ -26,6 +27,11 @@ from libs.proto.channel.envelope import (
     HeaderTag,
     MsgFlag,
     decode_envelope,
+    ControlFrame,
+    make_control_headers,
+    make_credit_envelope,
+    
+
     encode_envelope,
     make_end_headers,
 )
@@ -87,6 +93,11 @@ __all__ = [
     "HeaderTag",
     "HelloTag",
     "Message",
+    "_EOF",
+    "ControlFrame",
+    "make_control_headers",
+    "make_credit_envelope",
+    
     # hello
     "Mode",
     "MsgFlag",
