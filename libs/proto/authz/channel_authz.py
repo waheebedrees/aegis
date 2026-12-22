@@ -205,7 +205,7 @@ async def refresh_capability(
     channel: Channel, chain: bytes, key: CapabilityKey, *, timeout: float | None = None
 ) -> int:
     """Send a new chain in a sequenced CONTROL frame; the PoP binds the allocated seq."""
-    cfg = channel._config
+    cfg = channel.config
     if len(chain) + POP_LEN + _CONTROL_HEADER_OVERHEAD > cfg.max_header_bytes:
         raise AuthzError("TOKEN_TOO_LARGE", "chain exceeds CONTROL header budget")
     hello = channel.hello
