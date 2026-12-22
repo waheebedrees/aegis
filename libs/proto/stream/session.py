@@ -455,6 +455,11 @@ class Session:
         self._supervisor: asyncio.Task[None] | None = None
         self._open_lock = asyncio.Lock()
 
+        
+    @property
+    def not_after(self) -> float:
+        return self._host.not_after
+
     @property
     def stopping(self):
         return self._stopping

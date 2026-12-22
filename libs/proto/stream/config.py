@@ -89,7 +89,7 @@ class TransportConfig:
     frame_timeout: float = 30.0
     ping_interval: float = 20.0
     stream_idle_timeout: float = 300.0
-    skew: float = 30.0
+    skew: float = 5.0
     features: int = int(Feature.STREAMS)
     required_features: int = int(Feature.STREAMS)
     strict_features: bool = False
