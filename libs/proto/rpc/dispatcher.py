@@ -25,7 +25,7 @@ from libs.proto.rpc._core import (
     CLIENT_CALLS, SERVER_CALLS, DatagramServerCall, _BaseClientCall, _BaseServerCall, _CallCore,
 )
 from libs.proto.rpc.admission import AdmissionController
-from libs.proto.rpc.builtin import install_builtins
+from libs.proto.rpc.builtin import CORE_KINDS, install_builtins
 from libs.proto.rpc.context import (
     DEFAULT_PROPAGATION_MARGIN_S, CallContext, activate_call, derive_outbound_context,
 )
@@ -38,7 +38,6 @@ from libs.proto.types import AuthKind, Idempotency, Mode
 log = logging.getLogger(__name__)
 
 HELLO_EXT_CONTRACT_DIGEST: Final = 0x1000
-CORE_KINDS: Final = frozenset({"aegis.health/v1", "aegis.control/v1"})
 
 
 class CapabilityAuthorizer(Protocol):

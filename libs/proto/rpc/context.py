@@ -28,7 +28,11 @@ HARD_MAX_CATALOG_BYTES: Final[int] = 64 * 1024
 
 
 MAX_DETAIL_BYTES = 1024
-CORE_KINDS: Final[frozenset[str]] = frozenset({"aegis.health/v1", "aegis.control/v1"})
+CORE_KINDS: Final[frozenset[str]] = frozenset({
+    "sys.mesh.health/v1",
+    "sys.mesh.discovery/v1",
+    "sys.mesh.control/v1",
+})
 
 _CURRENT_CALL: contextvars.ContextVar[CallContext | None] = contextvars.ContextVar(
     "aegis_current_call", default=None

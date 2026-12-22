@@ -1,13 +1,19 @@
 # Wire Protocol & Messaging (`libs/proto`)
 
-> **Note:** This document describes the **currently implemented M1** `libs/proto` messaging layer. For the normative **Layers 5–7 Draft v1.1 protocol specification** (including target L5/L6 separation, typed calls, contracts, core services, and M1b–M7 milestones), see [mesh-protocol.md](./mesh-protocol.md).
+> **Note:** This document describes the `libs/proto` messaging and RPC stack. For the normative **Layers 5–7 protocol specification** (including target L5/L6 separation, typed calls, contracts, core services, and M1b–M7 milestones), see [mesh-protocol.md](./mesh-protocol.md).
 
-The **proto** package implements the secure, mode-enforced, deadline-aware application messaging layer for Aegis. It sits between the L4 stream transport (`libs/proto/stream`) and application-level workloads, providing structured envelope framing, type-safe TLV metadata headers, anti-bomb deserialization codecs, message fragmentation, and canonical error dispatch.
+The **proto** package implements the secure, mode-enforced, deadline-aware application messaging and RPC layers for Aegis. It sits between the L4 stream transport (`libs/proto/stream`) and application-level workloads, providing contract-driven RPC dispatch (`libs/proto/rpc`), structured envelope framing, type-safe TLV metadata headers, anti-bomb deserialization codecs, message fragmentation, and canonical error dispatch.
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────────┐
 │ Application Workloads (Orchestrator, Worker, Admission Gateway)             │
-│   Channel.send(obj) / Channel.recv() -> Any                                 │
+│   @service / @unary / MeshDispatcher / MeshClient                           │
+├─────────────────────────────────────────────────────────────────────────────┤
+│ libs/proto/rpc/ — L6 RPC Dispatch, Client, Registry, Policy & Built-ins     │
+│   MeshDispatcher • MeshClient • ServiceRegistry • AdmissionController       │
+├─────────────────────────────────────────────────────────────────────────────┤
+│ libs/proto/contracts/ — Service Contracts & TTLV Schemas                    │
+│   ServiceSpec • MethodContract • TTLVStruct • AuthSpec                      │
 ├─────────────────────────────────────────────────────────────────────────────┤
 │ libs/proto/channel/ — Mode-enforced, deadline-aware Channel                 │
 │   Channel • open_channel / accept_channel • _Operation • Two-phase FIN      │
@@ -263,11 +269,43 @@ await channel.close()
 
 ---
 
-## 8. Canonical Error & Status Architecture (`errors.py`)
+## 8. RPC Layer (`libs/proto/rpc/`)
+
+The L6 RPC layer lives in `libs/proto/rpc/` and builds typed, contract-enforced RPC dispatch and client invocation on top of `Channel` and `libs/proto/contracts/`.
+
+### 8.1 Service Declaration & Registry (`service.py`, `registry.py`)
+
+* Services are declared using `@service(kind)` and method decorators (`@unary`, `@client_stream`, `@server_stream`, `@bidi`, `@datagram`) bound to `MethodContract` definitions.
+* `ServiceRegistry` collects service instances (reserving the `sys.` prefix unless `allow_reserved=True`) and builds an immutable `ServiceCatalog` mapping `(kind, method, digest)` to `BoundMethod` handlers.
+
+### 8.2 Server Dispatch & Client (`dispatcher.py`, `mesh_client.py`, `_core.py`)
+
+* **`MeshDispatcher`**: Accepts incoming streams via `Channel.accept_channel`, enforces per-plane admission (`AdmissionController`), validates contract digests (`HELLO_EXT_CONTRACT_DIGEST`) and modes, executes `InterceptorChain`, and dispatches to typed server calls (`UnaryServerCall`, `ClientStreamServerCall`, `ServerStreamServerCall`, `BidiServerCall`, `DatagramServerCall`).
+* **`MeshClient`**: Dials peers over `Dialer`, derives outbound deadlines/tracing via `derive_outbound_context`, opens channels with contract digest extensions, and returns typed client calls (`UnaryClientCall`, `ClientStreamClientCall`, `ServerStreamClientCall`, `BidiClientCall`, `DatagramClientCall`).
+
+### 8.3 Built-in Services (`builtin.py`)
+
+`install_builtins()` automatically registers the `sys.mesh.*` core services on `MeshDispatcher`:
+
+| Service | Kind | Methods |
+|---|---|---|
+| `HealthService` | `sys.mesh.health/v1` | `health.check` (`UNARY`) |
+| `DiscoveryService` | `sys.mesh.discovery/v1` | `discovery.describe` (`UNARY`, scope `mesh:read`) |
+| `ControlService` | `sys.mesh.control/v1` | `control.drain`, `control.resume` (`UNARY`, scope `mesh:admin`) |
+
+### 8.4 Admission, Policy & Interceptors (`admission.py`, `policy.py`, `interceptors.py`)
+
+* **`AdmissionController`**: Thread-safe per-plane concurrency limiter (`Plane.CORE`, `Plane.RPC`, `Plane.SESSION`, `Plane.FABRIC`).
+* **`RolePolicyEngine`**: Default-deny RBAC and capability/capchain authorization (`CallPolicy`).
+* **`InterceptorChain`**: Runs client/server interceptors (`ClientCallInfo`, `ServerCallInfo`) around call execution.
+
+---
+
+## 9. Canonical Error & Status Architecture (`errors.py`)
 
 Aegis unifies all layer status codes and errors in `libs/proto/errors.py`.
 
-### 8.1 Wire Status Codes (`Status`)
+### 9.1 Wire Status Codes (`Status`)
 
 | Code | Value | Retryability | Description |
 |---|---|---|---|
@@ -291,14 +329,14 @@ Aegis unifies all layer status codes and errors in `libs/proto/errors.py`.
 | `MALFORMED` | `17` | Never | Framing or envelope parse failure. |
 | `POLICY_DENIED` | `18` | Never | Governance topology check failed. |
 
-### 8.2 Error Classification Sets
+### 9.2 Error Classification Sets
 
 * **`RETRYABLE`**: `{RESOURCE_EXHAUSTED, ABORTED, UNAVAILABLE}`
 * **`IDEMPOTENT_ONLY_RETRY`**: `{CANCELLED, DEADLINE_EXCEEDED}`
 
 ---
 
-## 9. Verification & Testing
+## 10. Verification & Testing
 
 The proto subsystem is validated with comprehensive unit, concurrency, property-based, and security matrix tests:
 

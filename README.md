@@ -429,15 +429,19 @@ aegis/
 ├── deploy/                    # Deployment profiles (SPIRE server/agent configs)
 ├── docs/                      # In-depth engineering specifications
 │   ├── capchain.md            # Complete Capchain v2 capability protocol specification
-│   ├── proto.md               # Wire protocol, messaging, codecs & channels specification
+│   ├── mesh-protocol.md       # Normative Layers 5–7 channel, RPC & contract specification
+│   ├── proto.md               # Wire protocol, messaging, RPC, codecs & channels specification
 │   └── transport.md           # Transport v4 layer & multiplexing specification
 ├── libs/                      # Core cryptographic & protocol libraries
 │   ├── agentid/               # Zero-downtime SPIFFE identity & SVID manager
 │   ├── capchain/              # Capability chains, gateway & checkpoint stores
-│   ├── proto/                 # Wire protocol, messaging, codecs, crypto & transport
+│   ├── proto/                 # Wire protocol, messaging, RPC, codecs, crypto & transport
+│   │   ├── authz/             # Channel & capability authorization helpers
 │   │   ├── channel/           # Mode-enforced Channel, envelopes, TLVs, fragmentation
 │   │   ├── codecs/            # Anti-bomb Raw, JSON, CBOR codecs with limits
+│   │   ├── contracts/         # Service contracts, MethodContract & TTLV schemas
 │   │   ├── crypto/            # RFC 5869 HKDF key derivation, stream HMAC signers
+│   │   ├── rpc/               # MeshDispatcher, MeshClient, ServiceRegistry, policy & built-ins
 │   │   ├── stream/            # Multiplexed L4 sessions, flow control, keepalive
 │   │   ├── tls/               # TLS 1.3 mTLS & SPIFFE peer verification
 │   │   ├── net.py             # Listener, Dialer, connection orchestration

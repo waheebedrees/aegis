@@ -1,14 +1,14 @@
 # Aegis Mesh Protocol — Layers 5–7 Specification
 
-**Status:** Draft v1.2 (L5 M1 + M1b complete; L6 M2a+ next)  
-**Scope:** Channel layer (L5), RPC runtime (L6), and application contract model (L7)  
+**Status:** Draft v1.3 (L5 `Channel`/`ChannelProtocol` & L6 `libs/proto/rpc/` core implemented; M5 discovery/retries/pooling & M6 relay next)  
+**Scope:** Channel layer (L5), RPC runtime (`libs/proto/rpc/`, L6), and application contract model (`libs/proto/contracts/`, L7)  
 **Related Specifications:**  
 - [transport.md](./transport.md) — L4 multiplexed stream transport, byte flow control, and SPIFFE mTLS  
-- [proto.md](./proto.md) — Current `libs/proto` implementation reference  
+- [proto.md](./proto.md) — Current `libs/proto` implementation reference (including `libs/proto/rpc/`)  
 - [capchain.md](./capchain.md) — Capability-chain authorization and proof-of-possession primitives  
 
 > The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHALL**, **SHALL NOT**, **SHOULD**, **SHOULD NOT**, **RECOMMENDED**, **MAY**, and **OPTIONAL** in this document are to be interpreted as described in RFC 2119.  
-> Sections marked **[Δ code]** describe normative behavior not yet implemented in code (all remaining items belong to L6).
+> Sections marked **[Δ code]** describe normative behavior not yet implemented in code (primarily M5–M6 features such as `Resolver`/`SessionPool`, automatic retries, `KEYED` idempotency store, and `aegis.route/v1` relay).
 
 ---
 
@@ -32,7 +32,7 @@
 - [15. Admission & Priority](#15-admission--priority)
 - [16. RPC Contracts](#16-rpc-contracts)
 - [17. Typed Call API](#17-typed-call-api)
-- [18. Runtime (MeshNode)](#18-runtime-meshnode)
+- [18. Runtime (`MeshDispatcher` / `MeshClient`)](#18-runtime-meshdispatcher--meshclient)
 - [19. Interceptors](#19-interceptors)
 - [20. Core Protocols](#20-core-protocols)
 - [21. Overlay Relay (M6, Design Reserved)](#21-overlay-relay-m6-design-reserved)
@@ -84,7 +84,7 @@ The following responsibilities are distinct. An implementation may surface them 
 
 | Component | Mapping / Role | Layer / Scope |
 |---|---|---|
-| `ContractRegistry` | `kind → ServiceSpec` | L6 (shared) |
+| `ServiceCatalog` / `ServiceRegistry` | `kind → ServiceSpec` & `(kind, method, digest) → BoundMethod` | L6 (shared) |
 | `HandlerTable` | `(kind, method) → bound handler` | L6 (server only) |
 | `CodecRegistry` | `content_type → Codec` | L6 (shared) |
 | `SchemaRegistry` | `schema_id → validator / adapter` | L6 (shared) |
@@ -604,7 +604,7 @@ class Resolver(Protocol):
 
 1. **TLS Identity:** After handshake, the client **MUST** verify `peer_spiffe_id == endpoint.expected_peer_id`. On mismatch, close the session, report `UNAUTHENTICATED`, and mark the endpoint suspect.
 2. **Local Policy:** The client **MUST** verify via local policy that the peer SPIFFE ID is authorized to serve `kind`.
-3. **Catalog Check:** The client **SHOULD** invoke `aegis.meta/v1.Describe` once per new session to verify kind/mode compatibility and cache features/limits; mismatches evict the endpoint for that kind with `UNIMPLEMENTED`.
+3. **Catalog Check:** The client **SHOULD** invoke `sys.mesh.discovery/v1.discovery.describe` once per new session to verify kind/mode compatibility and cache features/limits; mismatches evict the endpoint for that kind with `UNIMPLEMENTED`.
 
 ### 14.4 Endpoint Selection
 
@@ -617,7 +617,7 @@ class Resolver(Protocol):
 
 ## 15. Admission & Priority
 
-1. Nodes enforce `max_concurrent_calls`. Calls to `aegis.health/v1` and `aegis.control/v1` draw from a separate `reserved_core_calls` pool (default `8`) and are never starved by user traffic.
+1. Nodes enforce `max_concurrent_calls` via `AdmissionController`. Calls to `sys.mesh.health/v1` and `sys.mesh.control/v1` use `Plane.CORE` (`max_concurrent=16` by default) and are never starved by `Plane.RPC` user traffic.
 2. Admission **MUST** be atomic (check-and-acquire in one step).
 3. On capacity exhaustion:
    - If `queue_limit == 0` (default): reject immediately with `ERROR(RESOURCE_EXHAUSTED)` + `NOT_EXECUTED` + `RETRY_AFTER_MS`.
@@ -628,68 +628,72 @@ class Resolver(Protocol):
 
 ## 16. RPC Contracts
 
-### 16.1 Specification Objects
+### 16.1 Specification Objects (`libs/proto/contracts/contract.py`)
 
 ```python
-class Idempotency(Enum):
-    NONE = ...
-    IDEMPOTENT = ...
-    KEYED = ...
+class Idempotency(IntEnum):
+    NONE = 1
+    IDEMPOTENT = 2
+    KEYED = 3
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class MethodSpec:
-    name: str
+    method: str
     mode: Mode
-    request_schemas: frozenset[str] = frozenset()
-    response_schema: str = ""
-    idempotency: Idempotency = Idempotency.NONE
-    requires_capability: str | None = None
-    max_message_bytes: int | None = None     # <= channel max_message_bytes
+    content_type: str
+    request_schema: str
+    request_schema_digest: bytes
+    response_schema: str
+    response_schema_digest: bytes
+    auth: AuthSpec
+    effect: EffectKind
+    idempotency: Idempotency
+    max_request_bytes: int
+    max_response_bytes: int
+    max_deadline_ms: int
+    required_scopes: tuple[str, ...] = ()
+    initial_credit: int = 0
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class ServiceSpec:
     kind: str
     methods: Mapping[str, MethodSpec]
-    default_content_type: str = "application/cbor"
-    features: frozenset[str] = frozenset()
 ```
 
-Contracts are **pure data** with no handler references and **MUST** be importable by clients without pulling in server implementations.
+Contracts (`MethodContract`, `MethodSpec`, `ServiceSpec`, `AuthSpec`) are **pure data** with no handler references and **MUST** be importable by clients without pulling in server implementations.
 
-### 16.2 Declaration & Boot-Time Validation
+### 16.2 Declaration & Boot-Time Validation (`libs/proto/rpc/service.py`, `registry.py`)
 
-Services declare contracts via a `Service` builder on the service class:
+Services declare contracts via `@service(kind)` and mode-specific method decorators (`@unary`, `@client_stream`, `@server_stream`, `@bidi`, `@datagram`) bound to `MethodContract` instances, then register instances in `ServiceRegistry`:
 
 ```python
-class WorkerService:
-    rpc = Service("aegis.worker/v1", features={"execute", "cancel"})
+EXECUTE = MethodContract(
+    method="Execute",
+    mode=Mode.BIDI,
+    request=ExecuteReq,
+    response=ExecuteEvent,
+    auth=AuthSpec.mtls(),
+)
 
-    @rpc.bidi("Execute",
-              request_schemas={"aegis.worker.execute.req/v1"},
-              response_schema="aegis.worker.execute.event/v1")
+@service("aegis.worker/v1")
+class WorkerService:
+    @bidi(EXECUTE)
     async def execute(self, call: BidiServerCall[ExecuteReq, ExecuteEvent]) -> None: ...
 
-    @rpc.unary("Cancel",
-               request_schemas={"aegis.worker.cancel.req/v1"},
-               response_schema="aegis.worker.cancel.res/v1",
-               idempotency=Idempotency.IDEMPOTENT)
-    async def cancel(self, call: UnaryServerCall[CancelReq, CancelRes]) -> None: ...
-
-WORKER_V1: ServiceSpec = WorkerService.rpc.spec
+catalog: ServiceCatalog = ServiceRegistry().add(WorkerService()).build()
 ```
 
-Registration **MUST** fail at boot (never at first RPC) if:
-1. Decorator mode mismatches the annotated call class.
-2. Method names collide within a service.
-3. Any contract method lacks a bound handler.
-4. A `kind` is registered more than once on a node.
+Registration via `ServiceRegistry.add()` / `build()` **MUST** fail at boot (never at first RPC) if:
+1. Decorator mode or call type annotation mismatches the `MethodContract`.
+2. Method names or `(kind, method, digest)` keys collide within a service.
+3. Any contract method lacks a callable bound handler.
+4. A `kind` is registered more than once in a `ServiceRegistry`, or uses the reserved `sys.` prefix without `allow_reserved=True`.
 
-### 16.3 Deterministic Catalog
+### 16.3 Deterministic Catalog (`ServiceCatalog.catalog_bytes()`)
 
-- `ContractRegistry.catalog()` emits **deterministic CBOR** (RFC 8949 §4.2.1), bounded to `max_catalog_bytes` (default `16 KiB`).
-- Services are sorted by `kind`; methods are sorted by `name`.
-- Each method entry includes `mode`, `request_schemas`, `response_schema`, `idempotency`, `requires_capability`, and `max_message_bytes`.
-- Served via `aegis.meta/v1.Describe`.
+- `ServiceCatalog.catalog_bytes()` emits deterministic encoded `ServiceSpec` records (`encode_spec`), bounded to `max_catalog_bytes` (default `16 KiB`).
+- Methods are sorted deterministically by `(kind, method, digest)`.
+- Served via `sys.mesh.discovery/v1.discovery.describe` (`libs/proto/rpc/builtin.py`).
 
 ---
 
@@ -734,15 +738,17 @@ All server call classes also expose `fail(status, message, detail=, retry_after_
 
 All client call classes also expose `cancel()`, `remaining_s`, and `trailers` (populated after consuming peer terminal). Client calls are async context managers: normal exit closes gracefully; exception exit cancels.
 
-### 17.4 Application Errors **[Δ code]**
+### 17.4 Application Errors (`libs/proto/rpc/errors.py`)
 
 - Remote failures raise `RemoteError(status, message, retry_after_ms=, not_executed=, error_detail=, raw_status=)` (implemented in L5 under `ChannelError`).
-- Local API misuse (e.g., calling `respond()` twice) raises `CallError(FAILED_PRECONDITION)` before wire I/O (to be added in L6).
+- Local API misuse (e.g., calling `respond()` twice) raises `CallError(FAILED_PRECONDITION)` before wire I/O, and server handler faults raise `RpcError(status, message, detail=, retry_after_ms=)`.
 - Both share the `ChannelError` / `ProtocolError` hierarchy.
 
 ---
 
-## 18. Runtime (`MeshNode`)
+## 18. Runtime (`MeshDispatcher` / `MeshClient`)
+
+> **Implementation note:** The L6 runtime is implemented in `libs/proto/rpc/` via `MeshDispatcher` (`libs/proto/rpc/dispatcher.py`) and `MeshClient` (`libs/proto/rpc/mesh_client.py`), backed by `ServiceRegistry` / `ServiceCatalog` (`libs/proto/rpc/registry.py`) and `AdmissionController` (`libs/proto/rpc/admission.py`).
 
 ### 18.1 Server Dispatch Pipeline (Normative Order)
 
@@ -770,19 +776,20 @@ acquire session lease → verify SPIFFE ID (§14.3) → OPEN → typed call → 
 
 On close, the session lease is released **exactly once**. Circuit breakers treat `UNAVAILABLE`, transport faults, and `DEADLINE_EXCEEDED` as failures; application errors (e.g., `NOT_FOUND`) **MUST NOT** trip the breaker.
 
-### 18.3 Public Surface
+### 18.3 Public Surface (`MeshDispatcher` & `MeshClient`)
 
 ```python
-node.register(service_instance)
-await node.serve(listener)
-await node.drain(timeout_s); node.resume(); await node.close()
+# Server side (libs/proto/rpc/dispatcher.py)
+catalog = ServiceRegistry().add(WorkerService()).build()
+dispatcher = MeshDispatcher(spec=node_spec, catalog=catalog, interceptors=...)
+await dispatcher.handle_stream(stream)
+await dispatcher.drain(timeout_s=5.0); dispatcher.resume(); await dispatcher.close()
 
-call = await node.open(
-    spec, method, target=..., deadline=..., priority=...,
-    idempotency_key=..., headers=...
-)
-await node.unary(spec, method, req, target=...)
-node.server_stream(spec, method, req, target=...)
+# Client side (libs/proto/rpc/mesh_client.py)
+async with MeshClient(node_spec) as client:
+    call = await client.open_unary(target, kind="aegis.worker/v1", contract=CANCEL)
+    res = await call(CancelReq(...))
+    # Also: open_server_stream(), open_client_stream(), open_bidi(), open_datagram(), open_rpc_call()
 ```
 
 ---
@@ -813,18 +820,20 @@ class Interceptor(Protocol):
 
 ## 20. Core Protocols
 
-Core protocols are standard L7 services with no special runtime privileges other than reserved admission capacity ([§15](#15-admission--priority)).
+Core protocols are standard L7 services with no special runtime privileges other than reserved admission capacity ([§15](#15-admission--priority)). In `libs/proto/rpc/builtin.py`, the implemented built-in services are registered under `sys.mesh.*` (`sys.mesh.health/v1`, `sys.mesh.discovery/v1`, and `sys.mesh.control/v1`).
 
-| Kind | Methods | Capability |
-|---|---|---|
-| `aegis.meta/v1` | `Describe` (`UNARY`, `IDEMPOTENT`), `Ping` (`UNARY`, `IDEMPOTENT`) | None |
-| `aegis.health/v1` | `Check` (`UNARY`), `Watch` (`SERVER_STREAM`) | None |
-| `aegis.control/v1` | `Drain`, `Resume`, `Shutdown`, `Stats` (`UNARY`) | `control:<verb>` |
-| `aegis.events/v1` | `Publish` (`DATAGRAM`), `Subscribe` (`SERVER_STREAM`) | `events:publish`, `events:subscribe` |
-| `aegis.registry/v1` | `Register`, `Lookup`, `Watch` (optional, M5) | `registry:write` (`Register`) |
-| `aegis.route/v1` | `Forward` (`BIDI`, M6) | `route:forward` |
+| Kind | Methods | Capability / Scopes | Status |
+|---|---|---|---|
+| `sys.mesh.health/v1` | `health.check` (`UNARY`) | None | Implemented (`builtin.py`) |
+| `sys.mesh.discovery/v1` | `discovery.describe` (`UNARY`) | `mesh:read` | Implemented (`builtin.py`) |
+| `sys.mesh.control/v1` | `control.drain`, `control.resume` (`UNARY`, `IDEMPOTENT`) | `mesh:admin` | Implemented (`builtin.py`) |
+| `aegis.events/v1` | `Publish` (`DATAGRAM`), `Subscribe` (`SERVER_STREAM`) | `events:publish`, `events:subscribe` | Reserved (M5) |
+| `aegis.registry/v1` | `Register`, `Lookup`, `Watch` | `registry:write` (`Register`) | Reserved (M5) |
+| `aegis.route/v1` | `Forward` (`BIDI`) | `route:forward` | Reserved (M6) |
 
-### 20.1 `Describe` Response (`aegis.meta.describe.res/v1`)
+### 20.1 `Describe` (`sys.mesh.discovery/v1.discovery.describe`)
+
+In `libs/proto/rpc/builtin.py`, `DiscoveryService.describe` accepts `DescribeReq(index)` and returns `DescribeResp(total, kind, method, mode, digest)` for each registered method in the `ServiceCatalog`. The full node-level `Describe` metadata shape (limits & features) is reserved as:
 
 ```json
 {
@@ -843,11 +852,10 @@ Core protocols are standard L7 services with no special runtime privileges other
 }
 ```
 
-### 20.2 `aegis.health/v1` Semantics
+### 20.2 `sys.mesh.health/v1` Semantics
 
-- States: `SERVING`, `DEGRADED`, `NOT_SERVING`.
-- A draining node reports `NOT_SERVING`.
-- `Watch` emits the current state immediately, followed by each state transition.
+- States in `HealthResp.status`: `serving`, `draining`, `unknown`.
+- A draining node reports `draining` for non-core kinds and `serving` for `CORE_KINDS` (`sys.mesh.health/v1`, `sys.mesh.discovery/v1`, `sys.mesh.control/v1`).
 
 ### 20.3 `aegis.events/v1` Semantics
 
@@ -917,11 +925,11 @@ Every limit is configured and validated at component construction and enforced o
 |---|---|---|
 | **M1** ✅ | Hello, envelope, fragmentation, status, `Channel` (mode, deadline, terminals) | Complete |
 | **M1b** ✅ | Sans-I/O `ChannelProtocol`, `ERROR(CANCELLED)` ack (§3.3), unknown status (§6.2), required `METHOD`, `NOT_EXECUTED` wire header, `CREDIT` (§9), `CONTROL` (§10), fail-closed cancel/write-timeout (§13) | Complete |
-| **M2a** | `MethodSpec`, `ServiceSpec`, `Service` builder, `ContractRegistry`, catalog | Golden catalog bytes; boot-time mismatch errors |
-| **M2b** | 10 typed call classes, `CallError`, `CodecRegistry`, `SchemaRegistry`, per-message `CONTENT_TYPE` check (§7.4) | All mode pairs tested over in-memory `ByteStream` |
-| **M2c** | Minimal `MeshNode` (dispatch §18.1, `open()`, response completion §3.2.7, finalization) | Pre-dispatch rejections carry `NOT_EXECUTED` (§12.2); handler crash → clean `INTERNAL` |
-| **M3** | Core services (`meta`, `health`, `control`, `events`) | `Describe` round-trip; drain/resume state machine |
-| **M4** | Interceptors (trace, capability authz, quotas, audit) | Order tests; capability denial → `PERMISSION_DENIED` + `NOT_EXECUTED` |
+| **M2a** ✅ | `MethodContract`, `MethodSpec`, `ServiceSpec`, `AuthSpec`, `@service` decorators, `ServiceRegistry`, `ServiceCatalog` | Golden catalog bytes; boot-time mismatch errors |
+| **M2b** ✅ | 10 typed call classes (`_core.py`), `CallError`, `RpcError`, `CodecRegistry`, `TTLVStruct` schemas | All mode pairs tested over `Channel` |
+| **M2c** ✅ | `MeshDispatcher` & `MeshClient` (`libs/proto/rpc/dispatcher.py`, `mesh_client.py`) | Pre-dispatch rejections; handler crash → clean `INTERNAL` |
+| **M3** ✅ | Built-in `sys.mesh.*` services (`HealthService`, `DiscoveryService`, `ControlService` in `libs/proto/rpc/builtin.py`) | `Describe` round-trip; drain/resume state machine |
+| **M4** | `InterceptorChain`, `RolePolicyEngine`, `AdmissionController` (implemented); full quota & audit pipeline | Order tests; capability denial → `PERMISSION_DENIED` + `NOT_EXECUTED` |
 | **M5** | Discovery, `SessionPool`, retries, breaker, admission, `KEYED` idempotency | Retry-safety matrix tests; SPIFFE mismatch rejection |
 | **M6** | Overlay relay (`aegis.route/v1`) | TTL loop-freedom; bidirectional cancel/credit propagation |
 | **M7** | Conformance suite | Golden wire vectors; hostile-peer fuzzer |
@@ -950,9 +958,9 @@ Future compression support **MUST** define compressed and decompressed size limi
 
 **Decision:** The service catalog remains an L6 responsibility.
 
-The catalog **MUST NOT** be included in the L4 session handshake. Clients retrieve it through `aegis.meta/v1.Describe` and cache it per session.
+The catalog **MUST NOT** be included in the L4 session handshake. Clients retrieve it through `sys.mesh.discovery/v1.discovery.describe` and cache it per session.
 
-A catalog version or cryptographic hash (`catalog_hash`) **SHOULD** be included in the `Describe` response ([§20.1](#201-describe-response-aegismetadescriberesv1)) to support cache validation.
+A catalog version or cryptographic hash (`catalog_hash`) **SHOULD** be included in the `Describe` response ([§20.1](#201-describe-sysmeshdiscoveryv1discoverydescribe)) to support cache validation.
 
 ### 25.4 `DRAIN` Semantics
 
@@ -962,7 +970,7 @@ A `DRAIN` signal requests that the receiver stop admitting new logical work on t
 
 Each method defines what constitutes new work and how its handler responds to draining.
 
-Channel draining (`CONTROL` `DRAIN`), session draining (L4), and node draining (`aegis.control/v1.Drain`) remain separate operations.
+Channel draining (`CONTROL` `DRAIN`), session draining (L4), and node draining (`sys.mesh.control/v1.control.drain`) remain separate operations.
 
 ### 25.5 End-to-End Sealing
 
