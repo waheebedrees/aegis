@@ -1,100 +1,102 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
-import os
-import uuid
-from datetime import UTC, datetime
+import signal
+from types import SimpleNamespace
 
-from libs.agentid.identity import (
-    IdentitySnapshot,
-    bootstrap,
+from libs.agentid.identity import IdentitySnapshot, bootstrap
+from libs.agent_contracts import WORKER_RUN_V1, WorkerTaskReq, WorkerTaskRes
+from libs.proto.net import Listener, ListenerConfig, serve
+from libs.proto.rpc import (
+    MeshDispatcher,
+    ServiceRegistry,
+    UnaryServerCall,
+    service,
+    unary,
 )
-from libs.capchain.checkpoint import Stores, check_contract, migrate
 
-log = logging.getLogger("aegis.node")
+log = logging.getLogger("aegis.worker")
 
 
-def line(tag: str, snap: IdentitySnapshot) -> None:
-    now = datetime.now(UTC).strftime("%H:%M:%S")
-    print(
-        f"{now} {tag:<7} "
-        f"cred={snap.credential_id[12:24]}… "
-        f"bundle={snap.bundle_digest[7:19]}… "
-        f"remain={snap.remain:6.1f}s",
-        flush=True,
+class _Spec:
+    def __init__(self, spiffe_id, host, port, trust_domain, peers):
+        self.spiffe_id = spiffe_id
+        self.host = host
+        self.port = port
+        self.trust_domain = trust_domain
+        self.peers = peers
+
+    def peer(self, name):
+        return self.peers[name]
+
+
+@service("aegis.worker/v1")
+class WorkerService:
+    @unary(WORKER_RUN_V1)
+    async def run(self, call: UnaryServerCall[WorkerTaskReq, WorkerTaskRes]) -> None:
+        req = await call.request()
+        log.info("worker got task_id=%s payload=%r from=%s",
+                 req.task_id, req.payload, call.peer_id)
+        await call.respond(WorkerTaskRes(
+            task_id=req.task_id,
+            result=f"processed:{req.payload.upper()}",
+        ))
+
+
+
+
+def _spec() -> _Spec:
+    return _Spec(
+        spiffe_id="spiffe://spire.lab.acme/worker",
+        host="0.0.0.0",
+        port=8443,
+        trust_domain="spire.lab.acme",
+        peers={
+            "orchestrator": SimpleNamespace(
+                host="orchestrator",
+                port=8443,
+                spiffe_id="spiffe://spire.lab.acme/orchestrator",
+            ),
+        },
     )
 
-
-async def selftest() -> int:
-    failures = 0
-    async with await Stores.open("memory") as stores:
-        try:
-            await check_contract(stores)
-            print("  [ok]   memory")
-        except Exception as e:
-            failures += 1
-            print(f"  [FAIL] memory: {type(e).__name__}: {e}")
-
-    url = "redis://:your_redis_password@redis:6379/0"
-    url = os.environ["CAPCHAIN_REDIS_URL"]
-    print(f"{os.environ['CAPCHAIN_REDIS_PREFIX']=}")
-    print(f"{os.environ['CAPCHAIN_REDIS_URL']=}")
-
-    if url:
-        prefix = f"capchain:test:{uuid.uuid4().hex}"
-        try:
-            async with await Stores.open(
-                "redis",
-                redis_url=url,
-                prefix=prefix,
-                env="development",
-            ) as stores:
-                await check_contract(stores)
-            print("  [ok]   redis")
-        except Exception as e:
-            failures += 1
-            print(f"  [FAIL] redis: {type(e).__name__}: {e}")
-    dsn = os.environ.get("CAPCHAIN_TEST_POSTGRES")
-    if dsn:
-        schema = "capchain_test_" + uuid.uuid4().hex[:12]
-        try:
-            await migrate(dsn, schema)
-            async with await Stores.open(
-                "database",
-                postgres_dsn=dsn,
-                schema=schema,
-                env="development",
-            ) as stores:
-                await check_contract(stores)
-            print("  [ok]   database")
-        except Exception as e:
-            failures += 1
-            print(f"  [FAIL] database: {type(e).__name__}: {e}")
-    print(f"store selftest: {failures} failure(s)")
-    return failures
 
 
 async def main() -> None:
     boot = await bootstrap(watch=True)
-    line("initial", boot.identity.current)
+    log.info("worker identity: %s", boot.spiffe_id)
+    boot.identity.subscribe(lambda s: log.info(
+        "worker ROTATE cred=%s remain=%.1fs", s.credential_id[12:24], s.remain))
 
-    async def on_rotate(snap: IdentitySnapshot) -> None:
-        line("ROTATE", snap)
+    spec = _spec()
+    catalog = ServiceRegistry().add(WorkerService()).build()
+    dispatcher = MeshDispatcher(catalog=catalog)
 
-    def on(s):
-        asyncio.create_task(on_rotate(s))
+    listener = Listener(spec, ListenerConfig(ssl_context=boot.ssl.server))
 
-    boot.identity.subscribe(on)
+    shutdown = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        with contextlib.suppress(NotImplementedError, RuntimeError):
+            loop.add_signal_handler(sig, shutdown.set)
 
-    try:
-        await asyncio.Event().wait()  # run forever
-    finally:
-        await boot.stop()
+    async with listener, dispatcher:
+        log.info("worker serving on %s:%d", spec.host, spec.port)
+        task = asyncio.create_task(serve(listener, dispatcher.handle_stream))
+        try:
+            await shutdown.wait()
+        finally:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            await dispatcher.drain(timeout_s=5.0)
+
+    await boot.stop()
 
 
 if __name__ == "__main__":
-    try:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    with contextlib.suppress(KeyboardInterrupt):
         asyncio.run(main())
-    except KeyboardInterrupt:
-        pass

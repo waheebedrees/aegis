@@ -30,6 +30,7 @@ from .interceptors import (
     ServerCallInfo,
 )
 from .service import service, unary, datagram, server_stream, client_stream, service_def, bidi
+from .registry import BoundMethod, EMPTY_CATALOG, ServiceCatalog, ServiceRegistry
 
 from .dispatcher import MeshDispatcher
 from .idempotency import (

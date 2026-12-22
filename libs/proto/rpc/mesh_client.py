@@ -15,7 +15,8 @@ from libs.proto.net import Dialer, DialerConfig
 
 if TYPE_CHECKING:
     from config.governance import NodeConfig
-    from config.local_pki import NodeSpec
+
+
 from libs.proto.rpc._core import _CallCore
 from libs.proto.rpc._core import (
     BidiClientCall,
@@ -43,7 +44,7 @@ HELLO_EXT_CONTRACT_DIGEST: int = 0x1000
 class MeshClient:
     def __init__(
         self,
-        spec: NodeSpec | NodeConfig,
+        spec:  NodeConfig,
         *,
         dialer_config: DialerConfig | None = None,
         breaker: CircuitBreaker | None = None,
@@ -93,8 +94,6 @@ class MeshClient:
         traceparent: str | None = None,
         correlation_id: bytes | None = None,
         priority: int | None = None,
-        token: bytes = b"",
-        pop: bytes = b"",
         config: ChannelConfig | None = None,
         interceptors: InterceptorChain | None = None,
         headers: tuple[TLVEntry, ...] = (),
@@ -156,8 +155,6 @@ class MeshClient:
                 session,
                 kind=kind,
                 hello=info.hello,
-                token=token,
-                pop=pop,
                 config=config,
             )
 
@@ -197,8 +194,6 @@ class MeshClient:
         traceparent: str | None = None,
         correlation_id: bytes | None = None,
         priority: int | None = None,
-        token: bytes = b"",
-        pop: bytes = b"",
         config: ChannelConfig | None = None,
         interceptors: InterceptorChain | None = None,
         headers: tuple[TLVEntry, ...] = (),
@@ -225,8 +220,6 @@ class MeshClient:
                 traceparent=traceparent,
                 correlation_id=correlation_id,
                 priority=priority,
-                token=token,
-                pop=pop,
                 config=config,
                 interceptors=interceptors,
                 headers=headers,
@@ -244,8 +237,6 @@ class MeshClient:
         traceparent: str | None = None,
         correlation_id: bytes | None = None,
         priority: int | None = None,
-        token: bytes = b"",
-        pop: bytes = b"",
         config: ChannelConfig | None = None,
         interceptors: InterceptorChain | None = None,
         headers: tuple[TLVEntry, ...] = (),
@@ -273,8 +264,6 @@ class MeshClient:
                 traceparent=traceparent,
                 correlation_id=correlation_id,
                 priority=priority,
-                token=token,
-                pop=pop,
                 config=config,
                 interceptors=interceptors,
                 headers=headers,
@@ -292,8 +281,6 @@ class MeshClient:
         traceparent: str | None = None,
         correlation_id: bytes | None = None,
         priority: int | None = None,
-        token: bytes = b"",
-        pop: bytes = b"",
         config: ChannelConfig | None = None,
         interceptors: InterceptorChain | None = None,
         headers: tuple[TLVEntry, ...] = (),
@@ -321,8 +308,6 @@ class MeshClient:
                 traceparent=traceparent,
                 correlation_id=correlation_id,
                 priority=priority,
-                token=token,
-                pop=pop,
                 config=config,
                 interceptors=interceptors,
                 headers=headers,
@@ -341,8 +326,6 @@ class MeshClient:
         traceparent: str | None = None,
         correlation_id: bytes | None = None,
         priority: int | None = None,
-        token: bytes = b"",
-        pop: bytes = b"",
         config: ChannelConfig | None = None,
         interceptors: InterceptorChain | None = None,
         headers: tuple[TLVEntry, ...] = (),
@@ -391,8 +374,6 @@ class MeshClient:
                 traceparent=traceparent,
                 correlation_id=correlation_id,
                 priority=priority,
-                token=token,
-                pop=pop,
                 config=config,
                 interceptors=interceptors,
                 headers=headers,
@@ -439,8 +420,6 @@ class MeshClient:
                 traceparent=traceparent,
                 correlation_id=correlation_id,
                 priority=priority,
-                token=token,
-                pop=pop,
                 config=config,
                 interceptors=interceptors,
                 headers=headers,
@@ -460,8 +439,6 @@ class MeshClient:
         traceparent: str | None = None,
         correlation_id: bytes | None = None,
         priority: int | None = None,
-        token: bytes = b"",
-        pop: bytes = b"",
         config: ChannelConfig | None = None,
         interceptors: InterceptorChain | None = None,
         headers: tuple[TLVEntry, ...] = (),
@@ -489,8 +466,6 @@ class MeshClient:
                     traceparent=traceparent,
                     correlation_id=correlation_id,
                     priority=priority,
-                    token=token,
-                    pop=pop,
                     config=config,
                     interceptors=interceptors,
                     headers=headers,

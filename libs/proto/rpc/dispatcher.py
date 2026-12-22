@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import inspect
 import logging
 import time
@@ -42,7 +43,7 @@ from libs.proto.rpc.errors import  RpcError, _HandlerFault
 from libs.proto.rpc.policy import AuthorizationRequest, CallPolicy
 from libs.proto.rpc.registry import  BoundMethod, ServiceCatalog
 from libs.proto.stream.session import Session
-from libs.proto.types import  Idempotency, Mode
+from libs.proto.types import  AuthKind, Idempotency, Mode
 
 log = logging.getLogger(__name__)
 
@@ -85,16 +86,17 @@ async def _fail(
     status: Status,
     message: str = "",
     *,
-    detail: bytes = b"",
+    detail: bytes | str = b"",
     retry_after_ms: int = 0,
     not_executed: bool = False,
 ) -> None:
     if ch.send_closed:
         return
+    raw_detail = detail.encode("utf-8") if isinstance(detail, str) else (detail or b"")
     with contextlib.suppress(TimeoutError, ChannelError):
         async with asyncio.timeout(2.0):
             await ch.fail(
-                status, message, detail=detail, retry_after_ms=retry_after_ms,
+                status, message, detail=raw_detail, retry_after_ms=retry_after_ms,
                 not_executed=not_executed, timeout=None,
             )
 
@@ -169,7 +171,7 @@ class _KeyedUnaryCall(UnaryServerCall[Any, Any]):
 
     async def request(self) -> Any:
         req = await super().request()
-        fp = fingerprint_payload(self._core.codec, req)
+        fp = hashlib.sha256(self._core.contract.encode_request(req)).digest()
         decision = self._store.try_begin(self._scope, fp)
         if decision.state is IdempotencyState.NEW:
             self._owns_slot = True
@@ -228,6 +230,7 @@ class MeshDispatcher:
         )
         self.authenticator = authenticator
         self.verifier = verifier
+        self.listener = None  
         self.authorizer = authorizer
         self.call_policy = call_policy
         self.idempotency_store: IdempotencyStore = idempotency_store or InMemoryIdempotencyStore()
@@ -272,7 +275,8 @@ class MeshDispatcher:
         on_session_error: Callable[[Session, BaseException], None] | None = None,
     ) -> None:
         """Accept incoming sessions and streams from `listener` and dispatch RPCs."""
-        await _net_serve(listener, self.handle_stream, on_session_error=on_session_error)
+        self.listener = listener
+        await _net_serve(self.listener, self.handle_stream, on_session_error=on_session_error)
 
     async def handle_stream(self, stream: ByteStream) -> None:
         task = asyncio.current_task()
@@ -456,9 +460,10 @@ class MeshDispatcher:
                 self.idempotency_store.release(keyed_call._scope)
             if permit is not None:
                 permit.release()
-            with contextlib.suppress(TimeoutError, ChannelError):
-                async with asyncio.timeout(2.0):
-                    await ch.aclose()
+            if not ch.send_closed:
+                with contextlib.suppress(TimeoutError, ChannelError):
+                    async with asyncio.timeout(2.0):
+                        await ch.aclose()
             with contextlib.suppress(TimeoutError, ChannelError):
                 async with asyncio.timeout(5.0):
                     await ch.wait_closed()
