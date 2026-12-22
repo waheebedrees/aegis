@@ -1,14 +1,21 @@
 from __future__ import annotations
 
 
-from config.local_pki import NodeSpec
+import asyncio
+import time
+from typing import TYPE_CHECKING, Any, cast
+
 from libs.proto.channel.channel import Channel, ChannelConfig
 from libs.proto.channel.hello import ChannelHello
 from libs.proto.channel.tlv import TLVEntry
 from libs.proto.contracts.contract import MethodContract
 from libs.proto.contracts.types import Req, Res
-from libs.proto.errors import Status
-from libs.proto.net import Dialer
+from libs.proto.errors import RemoteError, Status, StreamError, TransportError
+from libs.proto.net import Dialer, DialerConfig
+
+if TYPE_CHECKING:
+    from config.governance import NodeConfig
+    from config.local_pki import NodeSpec
 from libs.proto.rpc._core import _CallCore
 from libs.proto.rpc._core import (
     BidiClientCall,
@@ -20,6 +27,7 @@ from libs.proto.rpc._core import (
     CLIENT_CALLS,
 )
 from libs.proto.rpc.errors import CallError
+from libs.proto.rpc.pool import CircuitBreaker, RetryPolicy, SessionPool
 from libs.proto.stream.session import Session
 from libs.proto.types import Idempotency, Mode
 from libs.proto.rpc.context import derive_outbound_context
@@ -33,9 +41,19 @@ HELLO_EXT_CONTRACT_DIGEST: int = 0x1000
 
 
 class MeshClient:
-    def __init__(self, spec: NodeSpec) -> None:
+    def __init__(
+        self,
+        spec: NodeSpec | NodeConfig,
+        *,
+        dialer_config: DialerConfig | None = None,
+        breaker: CircuitBreaker | None = None,
+        retry_policy: RetryPolicy | None = None,
+    ) -> None:
         self._spec = spec
-        self._dialer: Dialer | None = None
+        self._dialer_config = dialer_config or DialerConfig()
+        self._pool: SessionPool | None = None
+        self._breaker = breaker or CircuitBreaker()
+        self._retry_policy = retry_policy or RetryPolicy()
 
     async def __aenter__(self) -> MeshClient:
         return self
@@ -44,15 +62,23 @@ class MeshClient:
         await self.close()
 
     async def close(self) -> None:
-        if self._dialer is not None:
-            await self._dialer.close()
-            self._dialer = None
+        if self._pool is not None:
+            await self._pool.close()
+            self._pool = None
+
+    def _get_pool(self) -> SessionPool:
+        if self._pool is None:
+            self._pool = SessionPool(Dialer(self._spec, self._dialer_config))
+        return self._pool
 
     async def _dial(self, target: str, *, timeout: float | None = None) -> Session:
-        """Dial a peer. M5 will add session pooling."""
-        if self._dialer is None:
-            self._dialer = Dialer(self._spec)
-        return await self._dialer.dial(target, timeout=timeout)
+        """Acquire a pooled L4 Session to `target`, guarded by CircuitBreaker."""
+        self._breaker.check(target)
+        try:
+            return await self._get_pool().acquire(target, timeout=timeout)
+        except Exception as exc:
+            self._breaker.record_error(target, exc)
+            raise
 
     # ── Shared open path ────────────────────────────────────────────────
 
@@ -420,6 +446,75 @@ class MeshClient:
                 headers=headers,
             ),
         )
+
+    async def call_unary(
+        self,
+        target: str,
+        *,
+        kind: str,
+        contract: MethodContract[Req, Res],
+        request: Req,
+        deadline_s: float | None = None,
+        retry: RetryPolicy | None = None,
+        idempotency_key: bytes = b"",
+        traceparent: str | None = None,
+        correlation_id: bytes | None = None,
+        priority: int | None = None,
+        token: bytes = b"",
+        pop: bytes = b"",
+        config: ChannelConfig | None = None,
+        interceptors: InterceptorChain | None = None,
+        headers: tuple[TLVEntry, ...] = (),
+    ) -> Res:
+        """Execute a UNARY call with automatic retry & circuit-breaker tracking."""
+        policy = retry or self._retry_policy
+        eff_deadline_s = (
+            deadline_s if deadline_s is not None else contract.max_deadline_ms / 1000.0
+        )
+        deadline_at = time.monotonic() + eff_deadline_s
+
+        for attempt in range(1, policy.max_attempts + 1):
+            remaining = deadline_at - time.monotonic()
+            if remaining <= 0:
+                raise CallError(Status.DEADLINE_EXCEEDED, "call deadline exceeded")
+
+            opened = False
+            try:
+                call = await self.open_unary(
+                    target,
+                    kind=kind,
+                    contract=contract,
+                    deadline_s=remaining,
+                    idempotency_key=idempotency_key,
+                    traceparent=traceparent,
+                    correlation_id=correlation_id,
+                    priority=priority,
+                    token=token,
+                    pop=pop,
+                    config=config,
+                    interceptors=interceptors,
+                    headers=headers,
+                )
+                opened = True
+                res = await call(request)
+                self._breaker.record_success(target)
+                return res
+            except Exception as exc:
+                self._breaker.record_error(target, exc)
+                if isinstance(exc, (TransportError, StreamError)) and self._pool is not None:
+                    self._pool.invalidate(target)
+                if attempt >= policy.max_attempts or not policy.should_retry(
+                    exc, idempotency=contract.idempotency, opened=opened
+                ):
+                    raise
+                retry_after_ms = exc.retry_after_ms if isinstance(exc, RemoteError) else 0
+                delay = policy.next_delay_s(attempt, retry_after_ms=retry_after_ms)
+                remaining_after = deadline_at - time.monotonic()
+                if delay >= remaining_after:
+                    raise
+                await asyncio.sleep(delay)
+
+        raise AssertionError("unreachable")  # pragma: no cover
 
     # ── Backward-compatible dispatcher ──────────────────────────────────
 

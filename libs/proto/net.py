@@ -14,7 +14,7 @@ import contextlib
 import logging
 import ssl
 from dataclasses import dataclass, field
-from typing import AsyncIterator, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, AsyncIterator, Awaitable, Callable
 
 from libs.proto.errors import Status, StreamError, TransportError
 from libs.proto.stream.session import Session, TransportConfig
@@ -24,7 +24,18 @@ from libs.proto.tls import (
     TlsConnection,
     TlsPolicy,
 )
-from config.local_pki import PKI, NodeSpec
+from libs.proto.tls.identity.spiffe_authorizer import (
+    SpiffeAdapter,
+    authorize_id,
+    authorize_one_of,
+    make_adapter,
+)
+
+if TYPE_CHECKING:
+    from config.governance import NodeConfig
+    from config.local_pki import NodeSpec
+
+NodeLike = "NodeSpec | NodeConfig"
 
 
 log = logging.getLogger(__name__)
@@ -89,10 +100,87 @@ def make_client_ssl_context(
     return ctx
 
 
+def _trust_domain_for(spec: Any) -> str:
+    td = getattr(spec, "trust_domain", None)
+    if td:
+        return str(td)
+    tls_cfg = getattr(spec, "tls", None)
+    if tls_cfg is not None and getattr(tls_cfg, "trust_domains", None):
+        return str(next(iter(tls_cfg.trust_domains)))
+    spiffe_id = getattr(spec, "spiffe_id", "")
+    if spiffe_id.startswith("spiffe://"):
+        return spiffe_id[len("spiffe://") :].split("/", 1)[0]
+    raise ValueError("cannot determine trust_domain from node config")
+
+
+def _resolve_listen_address(spec: Any) -> tuple[str, int]:
+    if hasattr(spec, "listen"):
+        if spec.listen is None:
+            raise ValueError("node config has no [listen] section")
+        return (spec.listen.host, spec.listen.port)
+    return (spec.host, spec.port)
+
+
+def _resolve_endpoint(spec: Any, target: str) -> Any:
+    if hasattr(spec, "get_endpoint_for"):
+        return spec.get_endpoint_for(target)
+    return spec.peer(target)
+
+
+def _resolve_server_ssl(spec: Any, cfg: ListenerConfig) -> ssl.SSLContext:
+    if cfg.ssl_context is not None:
+        return cfg.ssl_context
+    if hasattr(spec, "server_ssl"):
+        return spec.server_ssl
+    raise ValueError("ListenerConfig.ssl_context is required when using NodeConfig")
+
+
+def _resolve_client_ssl(spec: Any, cfg: DialerConfig) -> ssl.SSLContext:
+    if cfg.ssl_context is not None:
+        return cfg.ssl_context
+    if hasattr(spec, "client_ssl"):
+        return spec.client_ssl
+    raise ValueError("DialerConfig.ssl_context is required when using NodeConfig")
+
+
+def _resolve_server_adapter(spec: Any, cfg: ListenerConfig) -> SpiffeAdapter:
+    if cfg.adapter is not None:
+        return cfg.adapter
+    if hasattr(spec, "server_adapter"):
+        return spec.server_adapter()
+    allowed = {e.spiffe_id for e in spec.peers.values()}
+    return make_adapter(
+        peer_id=spec.spiffe_id,
+        trust_domain=_trust_domain_for(spec),
+        authorize=authorize_one_of(allowed),
+        target_node_id=None,
+    )
+
+
+def _resolve_client_adapter(
+    spec: Any,
+    cfg: DialerConfig,
+    target: str,
+    endpoint: Any,
+) -> SpiffeAdapter:
+    if cfg.adapter_factory is not None:
+        return cfg.adapter_factory(target)
+    if hasattr(spec, "client_adapter"):
+        return spec.client_adapter(target)
+    return make_adapter(
+        peer_id=spec.spiffe_id,
+        trust_domain=_trust_domain_for(spec),
+        authorize=authorize_id(endpoint.spiffe_id),
+        target_node_id=endpoint.spiffe_id,
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ListenerConfig:
     transport: TransportConfig = field(default_factory=TransportConfig)
     tls_policy: TlsPolicy = field(default_factory=lambda: DEFAULT_TLS_POLICY)
+    ssl_context: ssl.SSLContext | None = None
+    adapter: SpiffeAdapter | None = None
     backlog: int = 128
     max_sessions: int = 1024  # total concurrent live sessions
     session_grace: float = 0.5  # drain time on close
@@ -112,7 +200,7 @@ class Listener:
     Sessions, but callers should also watch each Session for close.
     """
 
-    def __init__(self, spec: NodeSpec, cfg: ListenerConfig = ListenerConfig()) -> None:
+    def __init__(self, spec: NodeSpec | NodeConfig, cfg: ListenerConfig = ListenerConfig()) -> None:
         self._spec = spec
         self._cfg = cfg
         self._server: asyncio.Server | None = None
@@ -127,11 +215,13 @@ class Listener:
     async def start(self) -> None:
         if self._server is not None:
             return
+        listen_host, listen_port = _resolve_listen_address(self._spec)
+        server_ssl = _resolve_server_ssl(self._spec, self._cfg)
         self._server = await asyncio.start_server(
             self._on_connection,
-            host=self._spec.host,
-            port=self._spec.port,
-            ssl=self._spec.server_ssl,
+            host=listen_host,
+            port=listen_port,
+            ssl=server_ssl,
             backlog=self._cfg.backlog,
             ssl_handshake_timeout=self._cfg.transport.handshake_timeout,
         )
@@ -170,7 +260,7 @@ class Listener:
             tls = await TlsConnection.awrap(
                 reader,
                 writer,
-                adapter=self._spec.server_adapter(),
+                adapter=_resolve_server_adapter(self._spec, self._cfg),
                 policy=self._cfg.tls_policy,
             )
         except Exception as exc:
@@ -292,6 +382,8 @@ class Listener:
 class DialerConfig:
     transport: TransportConfig = field(default_factory=TransportConfig)
     tls_policy: TlsPolicy = field(default_factory=lambda: DEFAULT_TLS_POLICY)
+    ssl_context: ssl.SSLContext | None = None
+    adapter_factory: Callable[[str], SpiffeAdapter] | None = None
     connect_timeout: float = 10.0
     server_hostname: str = "aegis"  # SNI; not used for identity
 
@@ -309,20 +401,21 @@ class Dialer:
     this layer's job — build them on top.
     """
 
-    def __init__(self, spec: NodeSpec, cfg: DialerConfig = DialerConfig()) -> None:
+    def __init__(self, spec: NodeSpec | NodeConfig, cfg: DialerConfig = DialerConfig()) -> None:
         self._cfg = cfg
         self._spec = spec
         self._sessions: set[Session] = set()
         self._closing = False
 
-    async def dial(self, target, *, timeout: float | None = None) -> Session:
+    async def dial(self, target: str, *, timeout: float | None = None) -> Session:
         """Open one new Session to the configured peer."""
         if self._closing:
             raise TransportError(
                 "DIALER_CLOSED",
                 "dialer has been closed",
             )
-        endpoint = self._spec.get_endpoint_for(target)
+        endpoint = _resolve_endpoint(self._spec, target)
+        client_ssl = _resolve_client_ssl(self._spec, self._cfg)
 
         connect_timeout = timeout if timeout is not None else self._cfg.connect_timeout
 
@@ -331,7 +424,7 @@ class Dialer:
                 asyncio.open_connection(
                     host=endpoint.host,
                     port=endpoint.port,
-                    ssl=self._spec.client_ssl,
+                    ssl=client_ssl,
                     server_hostname=self._cfg.server_hostname,
                     ssl_handshake_timeout=self._cfg.transport.handshake_timeout,
                 ),
@@ -352,7 +445,7 @@ class Dialer:
             tls = await TlsConnection.awrap(
                 reader,
                 writer,
-                adapter=self._spec.client_adapter(target),
+                adapter=_resolve_client_adapter(self._spec, self._cfg, target, endpoint),
                 policy=self._cfg.tls_policy,
             )
         except Exception as exc:

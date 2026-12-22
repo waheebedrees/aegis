@@ -32,4 +32,18 @@ from .interceptors import (
 from .service import service, unary, datagram, server_stream, client_stream, service_def, bidi
 
 from .dispatcher import MeshDispatcher
+from .idempotency import (
+    IdempotencyDecision,
+    IdempotencyOutcome,
+    IdempotencyState,
+    IdempotencyStore,
+    InMemoryIdempotencyStore,
+)
 from .mesh_client import MeshClient
+from .pool import (
+    CircuitBreaker,
+    CircuitBreakerConfig,
+    CircuitState,
+    RetryPolicy,
+    SessionPool,
+)
