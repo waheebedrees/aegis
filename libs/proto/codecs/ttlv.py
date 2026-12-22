@@ -18,16 +18,14 @@ import struct
 import unicodedata
 from dataclasses import dataclass
 from typing import Any, Final
+from libs.proto.codecs import CodecError, CodecLimits, DEFAULT_LIMITS, ENVELOPE_LIMITS
 
 __all__ = [
     "ALIGN",
-    "DEFAULT_LIMITS",
-    "ENVELOPE_LIMITS",
     "HEADER_SIZE",
     "MAX_COMBINING_RUN",
     "MAX_EPOCH_US",
     "OPTIONAL_TAG_BIT",
-    "STRICT_LIMITS",
     "CodecLimits",
     "Item",
     "TTLVError",
@@ -64,7 +62,7 @@ _BOOL_FALSE: Final[bytes] = b"\x00" * 8
 _BOOL_TRUE: Final[bytes] = b"\x00" * 7 + b"\x01"
 
 
-class TTLVError(ValueError):
+class TTLVError(CodecError):
     """Wire/codec failure. `public_message` is safe to send to a peer."""
 
     public_message: str = "malformed_ttlv"
@@ -97,46 +95,6 @@ class Type(enum.IntEnum):
 
 
 _TYPE_VALUES: Final[frozenset[int]] = frozenset(int(t) for t in Type)
-
-
-# ─────────────────────────────────────────────────────────────────────────
-# Limits
-# ─────────────────────────────────────────────────────────────────────────
-
-@dataclass(frozen=True, slots=True)
-class CodecLimits:
-    max_total_bytes: int = 1 << 20          # whole message
-    max_value_bytes: int = 1 << 20          # one scalar value
-    max_depth: int = 16                     # STRUCTURE nesting
-    max_items: int = 4096                   # children in one STRUCTURE
-    max_materialized_slots: int = 16384     # total Items in the tree
-
-    def __post_init__(self) -> None:
-        for name in self.__slots__:
-            v = getattr(self, name)
-            if isinstance(v, bool) or not isinstance(v, int) or v < 1:
-                raise ValueError(f"CodecLimits.{name} must be a positive int")
-
-
-DEFAULT_LIMITS: Final[CodecLimits] = CodecLimits()
-
-# For untrusted outer envelopes parsed BEFORE a signature check.
-ENVELOPE_LIMITS: Final[CodecLimits] = CodecLimits(
-    max_total_bytes=256 * 1024,
-    max_value_bytes=128 * 1024,
-    max_depth=3,
-    max_items=16,
-    max_materialized_slots=64,
-)
-
-# For small control frames (hello, trailers).
-STRICT_LIMITS: Final[CodecLimits] = CodecLimits(
-    max_total_bytes=16 * 1024,
-    max_value_bytes=8 * 1024,
-    max_depth=4,
-    max_items=64,
-    max_materialized_slots=256,
-)
 
 
 # ─────────────────────────────────────────────────────────────────────────
@@ -611,6 +569,8 @@ def _decode_scalar(t: Type, buf: memoryview, body: int, length: int,
         return v
 
     raise TTLVError(f"undecodable type {t!r}", offset=body, tag_path=path)
+
+
 
 
 # ─────────────────────────────────────────────────────────────────────────

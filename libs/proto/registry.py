@@ -330,6 +330,8 @@ def unary_stream(
         idempotent=idempotent,
         mode=Mode.SERVER_STREAM
     )
+
+
 def stream_unary(
     name: str,
     *,

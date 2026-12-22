@@ -29,14 +29,18 @@ from libs.proto.codecs.ttlv import (
     MAX_COMBINING_RUN,
     MAX_EPOCH_US,
     OPTIONAL_TAG_BIT,
-    CodecLimits,
     Item,
     TTLVError,
     Type,
     decode,
     encode,
     is_comprehension_optional,
+    CodecLimits,
+
+    
 )
+from libs.proto.codecs import SchemaError
+
 from libs.proto.contracts.metatags import MetaTag, opt_child, partition_children, req_child
 
 __all__ = [
@@ -124,14 +128,6 @@ class Len:
 class Items:
     min: int | None = None
     max: int | None = None
-
-
-# ─────────────────────────────────────────────────────────────────────────
-# Errors & validation helpers
-# ─────────────────────────────────────────────────────────────────────────
-
-class SchemaError(TTLVError):
-    public_message: str = "schema_violation"
 
 
 def check_ident(name: str, kind: str) -> str:
@@ -872,6 +868,10 @@ class TTLVStruct(metaclass=_TTLVStructMeta):
 
     def validate(self) -> None:
         """Override in subclasses for cross-field invariants (raise SchemaError on failure)."""
+
+    @classmethod
+    def content_type(cls) -> str: return "application/ttlv"
+
 
     @classmethod
     def _ttlv_resolve(cls, extra_ns: Mapping[str, Any] | None = None) -> None:

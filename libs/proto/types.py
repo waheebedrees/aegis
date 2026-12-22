@@ -41,6 +41,18 @@ class Mode(enum.IntEnum):
     def request_is_replayable(self) -> bool:
         """The full request exists before the reply starts: UNARY, CLIENT_STREAM."""
         return self in (Mode.UNARY, Mode.CLIENT_STREAM)
+    
+    @property
+    def is_streaming(self) -> bool:
+        return self in (Mode.CLIENT_STREAM, Mode.SERVER_STREAM, Mode.BIDI)
+
+    @property
+    def is_server_streaming(self) -> bool:
+        return self in (Mode.SERVER_STREAM, Mode.BIDI)
+
+    @property
+    def is_client_streaming(self) -> bool:
+        return self in (Mode.CLIENT_STREAM, Mode.BIDI)
 
 
 @enum.unique

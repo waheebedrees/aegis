@@ -16,6 +16,9 @@ from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
 from libs.proto.errors import ProtocolError, Status
+from libs.proto.codecs.ttlv import decode, encode
+
+
 
 __all__ = [
     "CBOR",
@@ -48,6 +51,7 @@ _MAX_HARD_ITEMS = 1_000_000
 OCTET_STREAM = "application/octet-stream"
 JSON = "application/json"
 CBOR = "application/cbor"
+TTLV = "application/ttlv"
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +70,7 @@ class CodecLimits:
         if type(self.max_items) is not int or not 1 <= self.max_items <= _MAX_HARD_ITEMS:
             raise ValueError("max_items out of bounds")
 
+DEFAULT_LIMIT = CodecLimits()
 
 @runtime_checkable
 class Codec(Protocol):
@@ -73,8 +78,8 @@ class Codec(Protocol):
     def name(self) -> str: ...
     @property
     def content_type(self) -> str: ...
-    def encode(self, value: Any, schema_id: str = "") -> bytes: ...
-    def decode(self, data: bytes, schema_id: str = "") -> Any: ...
+    def encode(self, value: Any) -> bytes: ...
+    def decode(self, data: bytes) -> Any: ...
 
 
 class RawCodec:
@@ -91,7 +96,7 @@ class RawCodec:
     def content_type(self) -> str:
         return "application/octet-stream"
 
-    def encode(self, value: Any, schema_id: str = "") -> bytes:
+    def encode(self, value: Any) -> bytes:
         if type(value) is not bytes:
             raise ProtocolError(
                 Status.INVALID_ARGUMENT,
@@ -101,13 +106,32 @@ class RawCodec:
             raise ProtocolError(Status.OUT_OF_RANGE, str(len(value)))
         return value
 
-    def decode(self, data: bytes, schema_id: str = "") -> bytes:
+    def decode(self, data: bytes) -> bytes:
         if type(data) is not bytes:
             raise ProtocolError(Status.MALFORMED, "raw input must be bytes")
         if len(data) > self._limits.max_bytes:
             raise ProtocolError(Status.OUT_OF_RANGE, str(len(data)))
         return data
 
+class TTLV_Codec:
+    __slots__ = ("_limits",)
+
+    def __init__(self, limits: CodecLimits = CodecLimits()) -> None:
+        self._limits = limits
+
+    @property
+    def name(self) -> str:
+        return "raw"
+
+    @property
+    def content_type(self) -> str:
+        return "application/ttlv"
+
+    def encode(self, value: Any) -> bytes:
+        return encode(value)
+
+    def decode(self, data: bytes) -> Any:
+        return decode(data)
 
 def _check_json_depth(text: str, max_depth: int) -> None:
     """Linear pre-scan that defeats bracket-nesting RecursionError bombs."""
@@ -186,7 +210,7 @@ class JsonCodec:
     def content_type(self) -> str:
         return "application/json"
 
-    def encode(self, value: Any, schema_id: str = "") -> bytes:
+    def encode(self, value: Any) -> bytes:
         _validate_json_tree(value, limits=self._limits, depth=0, counter=[0])
         try:
             raw = json.dumps(
@@ -204,7 +228,7 @@ class JsonCodec:
             raise ProtocolError(Status.OUT_OF_RANGE, f"json {len(raw)}B")
         return raw
 
-    def decode(self, data: bytes, schema_id: str = "") -> Any:
+    def decode(self, data: bytes) -> Any:
         if type(data) is not bytes:
             raise ProtocolError(Status.MALFORMED, "json input must be bytes")
         if len(data) > self._limits.max_bytes:
@@ -275,7 +299,7 @@ class CborCodec:
     def content_type(self) -> str:
         return "application/cbor"
 
-    def encode(self, value: Any, schema_id: str = "") -> bytes:
+    def encode(self, value: Any) -> bytes:
         out = bytearray()
         self._enc(value, out, depth=0, counter=[0])
         if len(out) > self._limits.max_bytes:
@@ -353,7 +377,7 @@ class CborCodec:
             return
         raise ProtocolError(Status.INVALID_ARGUMENT, f"cbor cannot encode {t.__name__}")
 
-    def decode(self, data: bytes, schema_id: str = "") -> Any:
+    def decode(self, data: bytes) -> Any:
         if type(data) is not bytes:
             raise ProtocolError(Status.MALFORMED, "cbor input must be bytes")
         if not data:
@@ -489,11 +513,11 @@ class CborCodec:
         raise ProtocolError(Status.MALFORMED, f"cbor simple {ai}")
 
 
-def cbor_encode(obj: Any, schema_id: str = "") -> bytes:
-    return CborCodec().encode(obj, schema_id)
+def cbor_encode(obj: Any, limits:CodecLimits = DEFAULT_LIMIT) -> bytes:
+    return CborCodec(limits).encode(obj)
 
-def cbor_decode(raw: bytes) -> Any:
-    return CborCodec().decode(raw)
+def cbor_decode(raw: bytes, limits) -> Any:
+    return CborCodec(limits).decode(raw)
 
 
 class CodecRegistry:
@@ -524,12 +548,6 @@ class CodecRegistry:
         self._by_ct[ct] = codec
         self._by_name[codec.name] = codec
 
-    def get(self, content_type: str) -> Codec:
-        codec = self._by_ct.get(content_type)
-        if codec is None:
-            raise ProtocolError(Status.UNAVAILABLE, "unknown codec type ")
-        return codec
-
     def get_by_name(self, name: str) -> Codec:
         codec = self._by_name.get(name)
         if codec is None:
@@ -559,8 +577,6 @@ class CodecRegistry:
             f"no codec for {requested!r}"[:80],
         )
 
-    def content_types(self) -> tuple[str, ...]:
-        return tuple(sorted(self._by_ct))
 
     def freeze(self) -> "CodecRegistry":
         self._frozen = True
@@ -574,7 +590,7 @@ class CodecRegistry:
 
 
 def default_codecs(limits: CodecLimits = CodecLimits()) -> CodecRegistry:
-    return CodecRegistry((RawCodec(limits), JsonCodec(limits), CborCodec(limits)))
+    return CodecRegistry((RawCodec(limits), JsonCodec(limits), CborCodec(limits), TTLV_Codec(limits)))
 
 
 DEFAULT_CODECS = default_codecs().freeze()
