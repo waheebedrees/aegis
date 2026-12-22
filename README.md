@@ -425,7 +425,6 @@ aegis/
 │   └── clock.py               # Monotonic time reference
 ├── cli/                       # Production agent control CLI
 │   └── agentctl/              # `aegis` command implementation
-├── config/                    # Cluster governance & node configurations
 ├── deploy/                    # Deployment profiles (SPIRE server/agent configs)
 ├── docs/                      # In-depth engineering specifications
 │   ├── capchain.md            # Complete Capchain v2 capability protocol specification
@@ -433,15 +432,19 @@ aegis/
 │   ├── proto.md               # Wire protocol, messaging, RPC, codecs & channels specification
 │   └── transport.md           # Transport v4 layer & multiplexing specification
 ├── libs/                      # Core cryptographic & protocol libraries
+│   ├── config/                # Governance loader, node config schema, local PKI, TOML/JSON parsers
 │   ├── agentid/               # Zero-downtime SPIFFE identity & SVID manager
 │   ├── capchain/              # Capability chains, gateway & checkpoint stores
 │   ├── proto/                 # Wire protocol, messaging, RPC, codecs, crypto & transport
 │   │   ├── authz/             # Channel & capability authorization helpers
 │   │   ├── channel/           # Mode-enforced Channel, envelopes, TLVs, fragmentation
+│   │   ├── channel/           # Mode-enforced Channel, envelopes, TLVs, fragmentation +
+                               # DuplexPump (queue-based background reader/writer + credit manager)
 │   │   ├── codecs/            # Anti-bomb Raw, JSON, CBOR codecs with limits
 │   │   ├── contracts/         # Service contracts, MethodContract & TTLV schemas
 │   │   ├── crypto/            # RFC 5869 HKDF key derivation, stream HMAC signers
 │   │   ├── rpc/               # MeshDispatcher, MeshClient, ServiceRegistry, policy & built-ins
+                               #   + SessionPool, CircuitBreaker, RetryPolicy, IdempotencyStore, SingleFlight
 │   │   ├── stream/            # Multiplexed L4 sessions, flow control, keepalive
 │   │   ├── tls/               # TLS 1.3 mTLS & SPIFFE peer verification
 │   │   ├── net.py             # Listener, Dialer, connection orchestration
