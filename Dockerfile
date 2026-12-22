@@ -27,7 +27,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 
 COPY libs/agentid        ./libs/agentid
 COPY libs/transport      ./libs/transport
-COPY libs/capchain      ./libs/capchain
+COPY libs/proto          ./libs/proto
+COPY libs/capchain       ./libs/capchain
 COPY aegis/services/${SERVICE} ./services/${SERVICE}
 
 # ── builder-dev: editable installs (uv default) + file watcher ─────────────

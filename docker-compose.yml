@@ -7,7 +7,6 @@ x-spiffe: &spiffe
     LISTEN_HOST: 0.0.0.0
     LISTEN_PORT: '8443'
     SPIFFE_ENDPOINT_SOCKET: unix:///run/spire/sockets/agent.sock
-    POLICY_PATH: /app/policy.yaml
     TRUST_DOMAIN: ${TRUST_DOMAIN:-spire.lab.acme}
     ATTEST_INTERVAL_SECONDS: "${ATTEST_INTERVAL_SECONDS:-60}"
     LOG_LEVEL: info
@@ -15,7 +14,6 @@ x-spiffe: &spiffe
   security_opt: [no-new-privileges:true]
   volumes:
     - spire-sockets:/run/spire/sockets:ro
-    - ./policy.yaml:/app/policy.yaml:ro
     - ./libs:/app/libs:ro        
   networks: [node-net, data-net]
   depends_on:
