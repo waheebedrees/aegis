@@ -853,7 +853,7 @@ class SSLContextHolder:
             with self._lock:
                 for ctx in (self._server, self._client):
                     ctx.load_cert_chain(certfile=cert_file, keyfile=key_file)
-                    ctx.set_alpn_protocols(ALPN)
+                    ctx.set_alpn_protocols([ALPN])
                     ctx.load_verify_locations(cafile=bundle_file)
                 self._snapshot = snapshot
         finally:
