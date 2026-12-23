@@ -49,13 +49,15 @@ bundle:
 up: volume
 	$(COMPOSE) up -d spire-server volumes-init
 	@bash ./scripts/trust-bundle.sh
-	$(COMPOSE) up -d spire-agent orchestrator worker
+	docker compose up -d spire-agent
+
+	$(COMPOSE) up -d orchestrator worker tools llm-gateway
+
 	./$(REG_SCRIPT)
 
 	$(COMPOSE) logs -f spire-server spire-agent
 
 
-	
 # Stop all services, keep volumes
 down:
 	$(COMPOSE) down

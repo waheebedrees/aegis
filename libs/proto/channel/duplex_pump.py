@@ -228,7 +228,6 @@ class DuplexPump:
     def __init__(
         self,
         channel: Channel,
-
         *,
         grant_ready: asyncio.Event | None = None,
         credit_mode: CreditMode = CreditMode.AUTO,
@@ -341,9 +340,6 @@ class DuplexPump:
         """
         return self._ch.terminal_error is not None
     
-    # ── Send-side state ────────────────────────────────────────────────────
-
-
     @property
     def send_closed(self) -> bool:
         return self._ch.send_side.closed
@@ -355,8 +351,6 @@ class DuplexPump:
     @property
     def send_limit(self) -> int | None:
         return self._ch.send_side.limit
-
-
 
     @property
     def recv_closed(self) -> bool:
@@ -370,8 +364,6 @@ class DuplexPump:
     def recv_limit(self) -> int | None:
         return self._ch.recv_side.limit
 
-
-
     @property
     def peer_draining(self) -> bool:
         return self._ch.peer_draining
@@ -379,9 +371,6 @@ class DuplexPump:
     @property
     def peer_drain_reason(self) -> str:
         return self._ch.peer_drain_reason
-
-    # ── Internal state accessors (used by tests and sub-classes) ───────────
-
 
     @property
     def send_side(self) :
@@ -395,7 +384,6 @@ class DuplexPump:
     def remote_error(self):
         return self._ch.remote_error
 
-    # ── Authorized Client & Server Constructors ────────────────────────────
     @classmethod
     async def open_client(
         cls,

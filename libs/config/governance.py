@@ -90,7 +90,7 @@ from pathlib import Path
 from typing import Any, Generic, TypeVar
 
 import libs.capchain.capchain as cc
-from config._schema import (
+from libs.config._schema import (
     ConfigError,
     epoch,
     integer,

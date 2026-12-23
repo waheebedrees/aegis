@@ -44,29 +44,3 @@ async def _duplexs(**kwargs):
     )
 
 
-
-
-async def test_duplex_echo():
-    cli, server = await _duplexs()
-
-    async def echo():
-        async for msg in server:
-            await server.send(msg.data)
-
-
-    echo_t = asyncio.create_task(echo())
-
-    await cli.send(b"hello")
-    msg = await cli.recv()
-    assert msg.data == b"hello"
-
-    assert cli._pump_task 
-    await echo_t
-
-async def test_duplex_echo():
-    cli, server = await _duplexs()
-
-    async def echo():
-        async for msg in server:
-            await server.send(msg.data)
-

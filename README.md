@@ -1,22 +1,30 @@
-# AEGIS
 
-### A Cryptographic Security Fabric for Distributed AI Agents and Microservices
+<div align="center">
 
-**Identity. Authority. Communication.**
+```
+    _    _____ ____ ___ ____  
+   / \  | ____/ ___|_ _/ ___| 
+  / _ \ |  _|| |  _ | |\___ \ 
+ / ___ \| |__| |_| || | ___) |
+/_/   \_\_____\____|___|____/ 
+
+```
+
+[![Python Version](https://img.shields.io/badge/python-3.11%2B-blue.svg?style=for-the-badge&logo=python&logoColor=white)](https://www.python.org/)
+[![Security Architecture](https://img.shields.io/badge/Zero--Trust-SPIFFE%2FSPIRE-00C7B7.svg?style=for-the-badge)](https://spiffe.io/)
+[![Cryptography](https://img.shields.io/badge/Crypto-Ed25519%20%7C%20TLS%201.3-9cf.svg?style=for-the-badge)](https://tools.ietf.org/html/rfc8446)
+[![Code Style](https://img.shields.io/badge/code%20style-ruff-000000.svg?style=for-the-badge)](https://github.com/astral-sh/ruff)
+[![Type Checker](https://img.shields.io/badge/types-mypy%20strict-blue.svg?style=for-the-badge)](https://mypy.readthedocs.io/)
+[![Package Manager](https://img.shields.io/badge/managed%20by-uv-DE5FE9.svg?style=for-the-badge)](https://github.com/astral-sh/uv)
+
+**A Cryptographic, Zero-Trust Capability & Attested Transport Fabric for Autonomous Multi-Agent Networks**
+
+</div>
+
 
 Aegis is a security-focused communication fabric for distributed workloads. It combines workload identity, mutually authenticated transport, cryptographic capabilities, and typed communication protocols to make service-to-service interactions verifiable and constrained.
 
 Instead of relying exclusively on ambient credentials and broad service permissions, Aegis establishes explicit authority for individual interactions — with cryptographic identity, attenuated delegation, and channel-bound proof of possession.
-
-[![Python](https://img.shields.io/badge/python-3.11%2B-blue?logo=python&logoColor=white)](https://www.python.org/)
-[![License](https://img.shields.io/badge/license-Apache%202.0-green)](LICENSE)
-[![Release](https://img.shields.io/badge/release-v1.0.0-4B32C3)](https://github.com/waheebedrees/aegis/releases/tag/v1.0.0)
-[![SPIFFE/SPIRE](https://img.shields.io/badge/identity-SPIFFE%2FSPIRE-00C7B7)](https://spiffe.io/)
-[![TLS](https://img.shields.io/badge/transport-TLS%201.3-9cf)](https://www.rfc-editor.org/rfc/rfc8446)
-[![Crypto](https://img.shields.io/badge/cryptography-Ed25519%20%7C%20HKDF-9cf)](https://www.rfc-editor.org/rfc/rfc8032)
-[![Code Style](https://img.shields.io/badge/code%20style-ruff-000000)](https://github.com/astral-sh/ruff)
-[![Type Checking](https://img.shields.io/badge/types-mypy%20strict-blue)](https://mypy.readthedocs.io/)
-[![uv](https://img.shields.io/badge/managed%20by-uv-DE5FE9)](https://github.com/astral-sh/uv)
 
 ---
 

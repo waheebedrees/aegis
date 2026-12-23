@@ -24,8 +24,10 @@ members = [
   "aegis/services/worker",
   "aegis/services/tools",
   "aegis/services/llm-gateway",
+  "aegis/services/api-gateway",
   "cli/*",
 ]
+
 
 [dependency-groups]
 dev = [

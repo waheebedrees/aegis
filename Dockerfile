@@ -18,6 +18,7 @@ COPY aegis/services/orchestrator/pyproject.toml ./services/orchestrator/
 COPY aegis/services/worker/pyproject.toml       ./services/worker/
 COPY aegis/services/tools/pyproject.toml        ./services/tools/
 COPY aegis/services/llm-gateway/pyproject.toml  ./services/llm-gateway/
+COPY aegis/services/api-gateway/pyproject.toml  ./services/api-gateway/
 
 ARG SERVICE=orchestrator
 

@@ -37,4 +37,5 @@ create_or_update spiffe://$TRUST_DOMAIN/api-gateway 10010 "${TTL_OVERRIDE:-3600}
 create_or_update spiffe://$TRUST_DOMAIN/orchestrator     10001 "${TTL_OVERRIDE:-3600}"
 create_or_update spiffe://$TRUST_DOMAIN/worker      10002 "${TTL_OVERRIDE:-3600}"
 create_or_update spiffe://$TRUST_DOMAIN/llm-gateway 10020 "${TTL_OVERRIDE:-3600}"
-create_or_update spiffe://$TRUST_DOMAIN/data-api    10030 "${TTL_OVERRIDE:-3600}"
+create_or_update spiffe://$TRUST_DOMAIN/tools    10040 "${TTL_OVERRIDE:-3600}"
+# create_or_update spiffe://$TRUST_DOMAIN/data-api    10030 "${TTL_OVERRIDE:-3600}"

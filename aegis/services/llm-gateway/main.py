@@ -1,62 +1,95 @@
+"""LLM gateway: model inference with token accounting (mock)."""
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
-from datetime import UTC, datetime
 
-from libs.agentid import (
-    IdentitySnapshot,
-    bootstrap,
-)
+from libs.agent_contracts import LLM_COMPLETE_V1, LLMCompleteReq, LLMCompleteResp
+from libs.config.spec import Endpoint, ServiceSpec
+from libs.proto.errors import Status
+from libs.proto.rpc import UnaryServerCall, service, unary
+from libs.proto.rpc.runtime import run_service
 
-log = logging.getLogger("aegis.node")
+log = logging.getLogger("aegis.llm")
 
 
-def line(tag: str, snap: IdentitySnapshot) -> None:
-    now = datetime.now(UTC).strftime("%H:%M:%S")
-    print(
-        f"{now} {tag:<7} "
-        f"cred={snap.credential_id[12:24]}… "
-        f"bundle={snap.bundle_digest[7:19]}… "
-        f"remain={snap.remain:6.1f}s",
-        flush=True,
+def make_spec() -> ServiceSpec:
+    return ServiceSpec(
+        spiffe_id="spiffe://spire.lab.acme/llm-gateway",
+        host="0.0.0.0",
+        port=8443,
+        trust_domain="spire.lab.acme",
+        peers={
+            "worker": Endpoint(
+                host="worker", port=8443,
+                spiffe_id="spiffe://spire.lab.acme/worker",
+            ),
+        },
     )
 
 
-async def handler():
+@service("aegis.llm/v1")
+class LLMGatewayService:
+    def __init__(self) -> None:
+        self._tokens = 0
+        self._calls = 0
 
-    boot = await bootstrap(watch=True)
-    line("initial", boot.identity.current)
+    @unary(LLM_COMPLETE_V1)
+    async def complete(
+        self, call: UnaryServerCall[LLMCompleteReq, LLMCompleteResp]
+    ) -> None:
+        req = await call.request()
+        if not req.prompt:
+            await call.fail(Status.INVALID_ARGUMENT, "empty prompt")
+            return
+        if not (1 <= req.max_tokens <= 4096):
+            await call.fail(Status.INVALID_ARGUMENT, "max_tokens out of range")
+            return
 
-    async def on_rotate(snap: IdentitySnapshot) -> None:
-        line("ROTATE", snap)
+        # Mock model. Replace with:
+        #   resp = await anthropic.messages.create(...)
+        #   return LLMCompleteResp(completion=..., tokens_used=...)
+        completion = f"[llm:{req.max_tokens}] {req.prompt.upper()}"
 
-    def on(s):
-        asyncio.create_task(on_rotate(s))
+        tokens = len(req.prompt.split()) + len(completion.split())
+        self._calls += 1
+        self._tokens += tokens
+        log.info("call #%d tokens=%d cumulative=%d",
+                 self._calls, tokens, self._tokens)
 
-    boot.identity.subscribe(on)
+        await call.respond(LLMCompleteResp(
+            completion=completion, tokens_used=tokens,
+        ))
+
 
 
 async def main() -> None:
-    boot = await bootstrap(watch=True)
-    line("initial", boot.identity.current)
+    await run_service(
+        spec=make_spec(),
+        service_factory=lambda _client: LLMGatewayService(),
+        service_name="aegis.llm",
+    )
 
-    async def on_rotate(snap: IdentitySnapshot) -> None:
-        line("ROTATE", snap)
-
-    def on(s):
-        asyncio.create_task(on_rotate(s))
-
-    boot.identity.subscribe(on)
-
-    try:
-        await asyncio.Event().wait()  # run forever
-    finally:
-        await boot.stop()
 
 
 if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        pass
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+
+    async def _run_forever() -> None:
+        while True:
+            try:
+                await main()
+                return
+            except Exception as exc:
+                log.warning(
+                    "startup failed: %s: %s; retrying in 1s",
+                    type(exc).__name__, exc,
+                )
+                await asyncio.sleep(1)
+
+    with contextlib.suppress(KeyboardInterrupt):
+        asyncio.run(_run_forever())

@@ -120,7 +120,6 @@ services:
     build:
       context: .
       target: dev                 
-
       dockerfile: Dockerfile
       args:
         UID: '10002'
@@ -140,6 +139,82 @@ services:
           path: ./pyproject.toml
         - action: rebuild
           path: ./uv.lock
+  tools:
+    <<: *spiffe
+    image: agent-tools:dev                   
+    build:
+      context: .
+      target: dev                 
+      dockerfile: Dockerfile
+      args:
+        UID: '10040'
+        GID: '10040'
+        SERVICE: tools
+    container_name: tools
+    hostname: tools
+    labels:
+      role: tools
+    develop:
+      watch:
+        - action: sync
+          path: ./aegis/services/tools
+          target: /app
+          ignore: [__pycache__, "*.pyc"]
+        - action: rebuild
+          path: ./pyproject.toml
+        - action: rebuild
+          path: ./uv.lock
+  llm-gateway:
+    <<: *spiffe
+    image: llm-gateway:dev                   
+    build:
+      context: .
+      target: dev                 
+      dockerfile: Dockerfile
+      args:
+        UID: '10020'
+        GID: '10020'
+        SERVICE: llm-gateway
+    container_name: llm-gateway
+    hostname: llm-gateway
+    labels:
+      role: llm-gateway
+    develop:
+      watch:
+        - action: sync
+          path: ./aegis/services/llm-gateway
+          target: /app
+          ignore: [__pycache__, "*.pyc"]
+        - action: rebuild
+          path: ./pyproject.toml
+        - action: rebuild
+          path: ./uv.lock
+  api-gateway:
+    <<: *spiffe
+    image: api-gateway:dev                   
+    build:
+      context: .
+      target: dev                 
+      dockerfile: Dockerfile
+      args:
+        UID: '10010'
+        GID: '10010'
+        SERVICE: api-gateway
+    container_name: api-gateway
+    hostname: api-gateway
+    labels:
+      role: api-gateway
+    develop:
+      watch:
+        - action: sync
+          path: ./aegis/services/api-gateway
+          target: /app
+          ignore: [__pycache__, "*.pyc"]
+        - action: rebuild
+          path: ./pyproject.toml
+        - action: rebuild
+          path: ./uv.lock
+
   redis:
     image: redis:latest           
     ports:

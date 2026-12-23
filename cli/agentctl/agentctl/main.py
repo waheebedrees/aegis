@@ -105,7 +105,7 @@ SUBCOMMANDS
     set-enrollment-key    Pin the enrollment authority public key.
     set-enrollment-policy Set the enrollment ceiling / TTL / model.
 
-    set-policy            Set max_depth, models, peer_bound_tools.
+    set-policy            Set max_depth, peer_bound_tools.
     set-default-pricing   Set the fallback price.
 
     add-edge / remove-edge
@@ -171,7 +171,7 @@ from rich.table import Table
 from typer import BadParameter
 
 import libs.capchain.capchain as cc
-from config.governance import (
+from libs.config.governance import (
     _PEER_NAME,
     ConfigError,
     compile_document,
@@ -208,7 +208,7 @@ stderr = Console(stderr=True)
 
 
 class _State:
-    file: Path = Path("config/governance.toml")
+    file: Path = Path("bundle/governance.toml")
 
 
 state = _State()
@@ -369,7 +369,6 @@ def _render(doc: dict) -> str:
     L += [
         "[policy]",
         f"max_depth = {p['max_depth']}",
-        "models = [" + ", ".join(f'"{m}"' for m in p["models"]) + "]",
         "peer_bound_tools = [" + ", ".join(f'"{t}"' for t in p.get("peer_bound_tools", [])) + "]",
         "edges = [",
     ]
@@ -514,9 +513,7 @@ def _version_callback(value: bool) -> None:
 @app.callback(invoke_without_command=True)
 def _main_callback(
     ctx: typer.Context,
-    file: Annotated[Path, typer.Option("--file", help="Path to governance.toml")] = Path(
-        "config/governance.toml"
-    ),
+    file: Annotated[Path, typer.Option("--file", help="Path to governance.toml")] = state.file,
     verbose: Annotated[bool, typer.Option("-v", "--verbose", help="Verbose diagnostics")] = False,
     version: Annotated[
         bool,
@@ -615,7 +612,6 @@ def init(
         },
         "policy": {
             "max_depth": 1,
-            "models": ["key_bound"],
             "peer_bound_tools": [],
             "edges": [],
         },
@@ -740,7 +736,7 @@ def gen_node(
     peer: Annotated[
         list[str],
         typer.Option("--peer", help="NAME=HOST:PORT@SPIFFE_ID (repeatable)"),
-    ] = None,
+    ] = [],
     authority: Annotated[Path, typer.Option("--authority")] = Path("keys/authority.pub"),
     bundle: Annotated[Path, typer.Option("--bundle")] = Path("config/governance.bundle"),
     cert: Annotated[Path | None, typer.Option("--cert")] = None,
@@ -877,7 +873,6 @@ def _summarize(doc: dict) -> dict:
         },
         "policy": {
             "max_depth": doc["policy"]["max_depth"],
-            "models": doc["policy"]["models"],
             "edges": len(doc["policy"]["edges"]),
         },
         "issuance": len(doc.get("issuance", [])),
@@ -958,7 +953,6 @@ def show(
     for key in ("version", "not_before", "expires_at"):
         meta.add_row(key, str(doc.get(key, "?")))
     meta.add_row("max_depth", str(doc["policy"]["max_depth"]))
-    meta.add_row("models", ", ".join(doc["policy"]["models"]))
     meta.add_row("edges", str(len(doc["policy"]["edges"])))
     meta.add_row("issuance", f"{len(doc.get('issuance', []))} rule(s)")
     meta.add_row("enrollment", "set" if doc.get("enrollment") else "unset")
@@ -976,6 +970,7 @@ def validate(
     no_warnings: Annotated[bool, typer.Option("--no-warnings")] = False,
 ) -> None:
     """Run the exact validator nodes run at load time."""
+    print(state.file)
     raw = _load(state.file)
     try:
         compile_document(raw)
@@ -1180,7 +1175,6 @@ def set_enrollment_policy(
 @app.command("set-policy")
 def set_policy(
     max_depth: Annotated[int | None, typer.Option("--max-depth", min=0)] = None,
-    models: Annotated[str | None, typer.Option("--models")] = None,
     peer_bound_tools: Annotated[str | None, typer.Option("--peer-bound-tools")] = None,
     dry_run: Annotated[bool, typer.Option("--dry-run")] = False,
 ) -> None:
@@ -1189,8 +1183,6 @@ def set_policy(
     p = doc["policy"]
     if max_depth is not None:
         p["max_depth"] = max_depth
-    if models is not None:
-        p["models"] = _split(models)
     if peer_bound_tools is not None:
         p["peer_bound_tools"] = _split(peer_bound_tools)
     _commit(state.file, doc, dry_run=dry_run)
