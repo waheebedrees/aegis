@@ -482,77 +482,71 @@ It does not claim to prevent every consequence of a compromised process, host, o
 
 ---
 
-## Quick Start
+## API Overview
 
 ### Prerequisites
 
-- Python 3.11+
-- [uv](https://github.com/astral-sh/uv)
-- Docker
-- Docker Compose
-- Linux, macOS, or Windows with WSL2
+- **Python 3.13+**
+- **uv** — [install](https://github.com/astral-sh/uv) (`curl -LsSf https://astral.sh/uv/install.sh | sh`)
+- **Docker + Docker Compose** (for the SPIRE cluster)
+- Linux, macOS, or Windows WSL2
 
-### 1. Clone and install
+### 1. Install
 
 ```bash
 git clone https://github.com/waheebedrees/aegis.git
 cd aegis
-
 uv sync
 ```
 
-### 2. Configure the environment
+### 2. Environment
 
 ```bash
 cp .env.example .env
 ```
 
-Configure the development environment with your local database and trust-domain settings.
+Edit `.env` with your Postgres / Redis credentials and trust domain:
 
 ```env
-REDIS_PASSWORD=change_this_password
+REDIS_PASSWORD=aegis_super_secret_redis_pass
 POSTGRES_USER=capchain
-POSTGRES_PASSWORD=change_this_password
+POSTGRES_PASSWORD=aegis_super_secret_pg_pass
 POSTGRES_DB=capchain
 TRUST_DOMAIN=spire.lab.acme
 ```
 
-Use development-only credentials. Never commit real secrets.
+### 3. Bootstrap Governance
 
-### 3. Bootstrap governance
-
-Aegis includes a CLI for creating and validating governance configuration.
-
-The following is an example development workflow:
+Aegis ships a CLI (`aegis`) for trust bootstrap. Everything is declarative, validated at compile time, and signed offline.
 
 ```bash
-# Generate Ed25519 keys
+# 1) Generate Ed25519 keypairs (authority, issuer, enrollment, agent keys)
 uv run aegis gen-keys --dir keys --agents node-2
 
-# Initialize governance
+# 2) Initialize governance
 uv run aegis init \
-    --issuer-key keys/issuer.pub \
-    --issuer-spiffe spiffe://spire.lab.acme/orchestrator \
+    --issuer-key     keys/issuer.pub \
+    --issuer-spiffe  spiffe://spire.lab.acme/orchestrator \
     --enrollment-key keys/enrollment.pub \
-    --not-before 2026-01-01T00:00:00Z \
-    --expires-at 2026-04-01T00:00:00Z \
-    --out config/governance.toml
+    --not-before     2026-01-01T00:00:00Z \
+    --expires-at     2026-04-01T00:00:00Z \
+    --out            config/governance.toml
 
-# Define tool pricing
+# 3) Pricing (microcredits per tool call)
 uv run aegis add-pricing --tool compute:execute --base 1000
-uv run aegis add-pricing --tool database:query --base 500
+uv run aegis add-pricing --tool database:query  --base 500
 
-# Define delegation relationships
+# 4) Delegation edges
 uv run aegis add-edge \
     --parent spiffe://spire.lab.acme/orchestrator \
-    --child spiffe://spire.lab.acme/worker \
+    --child  spiffe://spire.lab.acme/worker \
     --max-ttl 3600 \
     --max-children 4 \
     --ceiling-tools "compute:execute,database:query" \
     --ceiling-budget 5000000 \
     --ceiling-audience spiffe://spire.lab.acme/gateway
 
-# Define initial issuance policy
+# 5) Initial issuance policy
 uv run aegis add-issuance \
     --holder spiffe://spire.lab.acme/worker \
     --ttl 600 \
@@ -562,71 +556,84 @@ uv run aegis add-issuance \
     --scope-budget 1000000 \
     --scope-audience spiffe://spire.lab.acme/gateway
 
-# Validate and sign
+# 6) Validate and sign
 uv run aegis validate
-uv run aegis sign \
-    --key keys/authority.seed \
-    --out config/governance.bundle
+uv run aegis sign --key keys/authority.seed --out config/governance.bundle
 ```
 
-The resulting signed governance bundle is distributed to the participating nodes and verified against the configured authority keys.
+The signed bundle is loaded by every node. Because it's signed by an offline authority key and digested deterministically, all nodes agree on policy without coordination.
 
-### 4. Start the development infrastructure
+### 4. Run the Cluster
 
 ```bash
-make certs
-make volume
-make up
-make status
-make entries
+make certs        # generate SPIRE node attestation certs (x509pop)
+make volume       # initialize volumes
+make up           # bring up SPIRE server, agent, Postgres, Redis, workloads
+make status       # check attested agents
+make entries      # list registration entries
 ```
 
-This starts the development environment, including the SPIRE infrastructure, PostgreSQL, Redis, and configured workloads.
+At this point:
 
-### 5. Run the tests
+- **SPIRE server** is issuing X.509-SVIDs to each workload
+- **SPIRE agent** has completed x509pop node attestation and is serving the Workload API
+- **Orchestrator** and **worker** have loaded their SVIDs, established mTLS, and can exchange RPCs
 
-```bash
-uv run pytest tests/unit -v
+### 5. Send Your First RPC
+
+```python
+from agent_contracts import WORKER_RUN_V1, WorkerTaskReq
+from agentid.identity import bootstrap
+from libs.proto.net import DialerConfig
+from libs.proto.rpc import MeshClient
+
+async def demo():
+    boot = await bootstrap(watch=True)
+    client = MeshClient(spec, dialer_config=DialerConfig(ssl_context=boot.ssl.client))
+
+    res = await client.call_unary(
+        "worker",
+        kind="aegis.worker/v1",
+        contract=WORKER_RUN_V1,
+        request=WorkerTaskReq(task_id="t-1", payload="hello"),
+    )
+    print(res)
 ```
 
-For a complete integration environment, follow the deployment and testing instructions in the repository.
+Watch the logs: you'll see `session up peer=spiffe://spire.lab.acme/worker`, the task request, the response, and continuous SVID rotation every 60s — with **zero failed calls**.
 
 ---
 
-## API Overview
+## 📖 API Reference
 
-The following examples illustrate the primary programming interfaces. Consult the implementation and specifications for complete configuration requirements.
-
-### Identity bootstrap
+### Identity Layer
 
 ```python
-from agentid.identity import bootstrap
+from agentid.identity import bootstrap, IdentitySnapshot
 
-boot = await bootstrap(
-    watch=True,
-    socket_path="unix:///run/spire/sockets/agent.sock",
-)
+boot = await bootstrap(watch=True, socket_path="unix:///run/spire/sockets/agent.sock")
 
-print(boot.spiffe_id)
-print(boot.identity.current)
+boot.spiffe_id                       # "spiffe://spire.lab.acme/orchestrator"
+boot.identity.current                # IdentitySnapshot
+boot.identity.current.credential_id  # "x509-sha256:..."
+boot.identity.current.bundle_digest  # "sha256:..."
+boot.identity.current.remain         # float seconds until expiry
 
-client_ssl = boot.ssl.client
-server_ssl = boot.ssl.server
+boot.ssl.server                      # ssl.SSLContext (mutated on rotation)
+boot.ssl.client                      # ssl.SSLContext (mutated on rotation)
 
+boot.identity.subscribe(callback)    # call fn(snapshot) on each rotation
 await boot.stop()
 ```
 
-The identity service exposes snapshots and rotation notifications.
-
-### Capability issuance and delegation
+### Capability Chains
 
 ```python
 import libs.capchain.capchain as cc
 
+# Issue a root token (offline / authority)
 root = cc.issue_root(
-    issuer_key,
-    issuer_id,
-    holder_id,
+    issuer_key, issuer_id, holder_id,
     model=cc.Model.KEY_BOUND,
     cnf_pub=holder_public_key,
     audience="spiffe://acme/gateway",
@@ -636,80 +643,104 @@ root = cc.issue_root(
     max_depth=3,
 )
 
+# Attenuate (sub-delegate with narrower authority)
 child = cc.attenuate(
-    parent_token=root,
-    parent_key=holder_key,
+    parent_token=root, parent_key=holder_key,
     new_holder="spiffe://acme/subworker",
     cnf_pub=subworker_public_key,
     tools=["database:query"],
     budget_micros=100_000,
     ttl_seconds=300,
 )
-```
 
-The child capability narrows the parent's authority.
+# Verify (gateway side)
+try:
+    grant = cc.verify_chain(
+        token=child,
+        now=int(time.time()),
+        expected_audience="spiffe://acme/gateway",
+    )
+except cc.RejectError as e:
+    print(e.code, e.detail)         # POLICY_DENIED / SIGNATURE_INVALID / etc.
+```
 
 ### Typed RPC
 
 ```python
-from libs.proto.rpc import MeshClient
+from libs.proto.rpc import MeshClient, MeshDispatcher, ServiceRegistry
+from libs.proto.contracts.contract import AuthSpec, MethodContract
+from libs.proto.types import EffectKind, Idempotency, Mode
 
-client = MeshClient(
-    spec,
-    dialer_config=DialerConfig(
-        ssl_context=boot.ssl.client,
-    ),
+class MyReq(TTLVStruct, tag=0x030001, name="my.req.v1"): ...
+class MyRes(TTLVStruct, tag=0x030002, name="my.res.v1"): ...
+
+MY_V1 = MethodContract(
+    method="run",
+    mode=Mode.UNARY,
+    request=MyReq, response=MyRes,
+    idempotency=Idempotency.KEYED,
+    effect=EffectKind.EXTERNAL,
+    max_deadline_ms=30_000,
+    max_request_bytes=4096, max_response_bytes=4096,
+    auth=AuthSpec.mtls(),
 )
 
-result = await client.call_unary(
-    "worker",
-    kind="aegis.worker/v1",
-    contract=WORKER_RUN_V1,
-    request=WorkerTaskReq(
-        task_id="task-001",
-        payload="hello",
-    ),
+# Client — one opener per mode
+call = await client.open_unary("worker", kind="my.svc/v1", contract=MY_V1)
+res  = await call(MyReq(text="hello"))
+
+# Or with retry + circuit breaker + session pool
+res = await client.call_unary(
+    "worker", kind="my.svc/v1", contract=MY_V1,
+    request=MyReq(text="hello"),
+    idempotency_key=b"req-42",
 )
 
-print(result)
+# Server — one class per service, one method per contract
+@service("my.svc/v1")
+class MyService:
+    @unary(MY_V1)
+    async def run(self, call: UnaryServerCall[MyReq, MyRes]) -> None:
+        req = await call.request()
+        await call.respond(MyRes(text=req.text.upper()))
+
+catalog = ServiceRegistry().add(MyService()).build()
+dispatcher = MeshDispatcher(catalog=catalog)
 ```
 
-The RPC runtime uses explicit method contracts to define the communication interface.
+All five modes have dedicated openers (`open_unary`, `open_server_stream`, `open_client_stream`, `open_bidi`, `open_datagram`) that **reject a mismatched contract at the call site**, not on the wire.
 
-### Channel communication
+### Channel (L5)
 
-For applications requiring lower-level access to the channel abstraction:
+The raw `Channel` is available when you need it, but `DuplexPump` is what most applications should use:
 
 ```python
 from libs.proto.channel.duplex_pump import (
-    DuplexPump,
-    LocalCredentials,
-    PeerVerification,
-    CreditMode,
+    DuplexPump, LocalCredentials, PeerVerification, CreditMode,
 )
 
 async with DuplexPump.open_client(
-    transport,
-    kind,
-    hello,
-    local_creds=LocalCredentials(
-        key=my_key,
-        issue_chain=my_issuer,
-        refresh_every_s=30,
-    ),
-    peer_verify=PeerVerification(
-        verifier=gw_verifier,
-    ),
+    transport, kind, hello,
+    local_creds=LocalCredentials(key=my_key, issue_chain=my_issuer, refresh_every_s=30),
+    peer_verify=PeerVerification(verifier=gw_verifier),
     credit_mode=CreditMode.AUTO,
 ) as pump:
-
     await pump.send_bytes(b"hello")
-
-    async for chunk in pump:
+    async for chunk in pump:            # recv_bytes / EOF on close
         print(chunk)
 ```
 
-`DuplexPump` provides a higher-level interface while preserving the underlying channel's lifecycle and protocol semantics.
+`DuplexPump` is **composition, not inheritance** — it wraps a `Channel` and exposes only:
+
+- `send_bytes(payload, headers=, timeout=)`
+- `recv_bytes(timeout=)` / `async for` iteration
+- `close_send(trailers=, timeout=)`
+- `release_credit(n)` (in `CreditMode.MANUAL`)
+- Read-only properties: `hello`, `terminated`, `send_closed`, `recv_closed`, `credentials`, `peer_id`, `deadline`, `terminal_error`, `peer_trailers`, `send_side`, `recv_side`, `remote_error`
+
+The raw `send` / `recv_message` / `grant_credit` are **not** on the pump — calling them is an `AttributeError`, not a silent race with the pump's background tasks.
+
+---
 
 ---
 
