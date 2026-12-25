@@ -9,5 +9,5 @@
 
 /// Error types for `aegis-types`.
 pub mod error;
-
+// pub mod canonical;
 

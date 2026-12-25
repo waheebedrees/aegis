@@ -17,7 +17,7 @@ members = [
 
 [workspace.lints.rust]
 unsafe_code  = "forbid"
-missing_docs = "warn"
+# missing_docs = "warn"
 
 [workspace.lints.clippy]
 unwrap_used              = "deny"
@@ -39,10 +39,27 @@ repository   = "https://github.com/waheebedrees/aegis"
 publish      = false
 
 [workspace.dependencies]
+
+aegis-types = { path = "crates/aegis-types" }
+aegis-crypto = { path = "crates/aegis-crypto", default-features = false }
+aegis-proto = { path = "crates/aegis-proto", default-features = false }
+aegis-tls = { path = "crates/aegis-tls", default-features = false }
+
 # Declare shared external crates here:
 serde = { version = "1.0", features = ["derive"] }
 tokio = { version = "1.40", features = ["full"] }
+rustls = { version = "0.23", default-features = false, features = ["std", "aws-lc-rs"] }
+tokio-rustls = { version = "0.26", default-features = false }
+tokio-util = { version = "0.7", default-features = false }
+
+# Pin ONE version across the entire workspace (match your Cargo.lock)
+hmac = "0.12"
+sha2 = "0.10"
+zeroize = "1.8"
+
 
 # Declare internal workspace crates here so others can share them easily:
-aegis-types = { path = "crates/aegis-types" }
-
+ed25519-dalek = "2"
+hex = "0.4"
+thiserror = "2"
+bytes = "1"                                 
