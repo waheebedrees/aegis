@@ -99,4 +99,27 @@ __pycache__/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+.hypothesis
 dev
+
+
+
+
+# Rust
+/target
+Cargo.lock.bak
+**/*.rs.bk
+
+# Python (frozen reference)
+python/.venv/
+python/**/__pycache__/
+python/**/*.pyc
+python/.pytest_cache/
+python/.mypy_cache/
+python/.ruff_cache/
+python/*.egg-info/
+
+# Editor / OS
+.vscode/
+.idea/
+.DS_Store

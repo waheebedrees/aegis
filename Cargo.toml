@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/aegis-types",
+    "crates/aegis-crypto",
+    "crates/aegis-tls",
+    "crates/aegis-proto",
+    "crates/aegis-stream",
+    "crates/aegis-e2e",
+    "crates/aegis-channel",
+    "crates/aegis-channel-authz",
+    "crates/aegis-capchain",
+    "crates/aegis-rpc",
+    "crates/aegis",
+]
+
+
+[workspace.lints.rust]
+unsafe_code  = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+unwrap_used              = "deny"
+expect_used              = "deny"
+panic                    = "deny"
+indexing_slicing         = "deny"
+arithmetic_side_effects  = "deny"
+cast_possible_truncation = "deny"
+cast_possible_wrap       = "deny"
+cast_sign_loss           = "deny"
+
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license      = "Apache-2.0"
+repository   = "https://github.com/waheebedrees/aegis"
+publish      = false
+
+[workspace.dependencies]
+# Declare shared external crates here:
+serde = { version = "1.0", features = ["derive"] }
+tokio = { version = "1.40", features = ["full"] }
+
+# Declare internal workspace crates here so others can share them easily:
+aegis-types = { path = "crates/aegis-types" }
+
