@@ -1,6 +1,3 @@
-
 //! aegis-main
 
-fn main() {
-
-}
+fn main() {}

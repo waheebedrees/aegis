@@ -27,20 +27,20 @@ impl Writer {
     /// Tags are programmer-controlled `&'static str` — never peer-controlled.
     /// Panics if `tag` is empty, non-ASCII, or longer than 255 bytes.
     pub fn field(&mut self, tag: &'static str, value: &[u8]) {
-            debug_assert!(!tag.is_empty(), "empty tag");
-            debug_assert!(tag.is_ascii(), "non-ASCII tag: {:?}", tag);
-            debug_assert!(tag.len() <= u8::MAX as usize, "tag too long: {}", tag.len());
-            let Ok(tag_len) = u8::try_from(tag.len()) else {
-                return;
-            };
+        debug_assert!(!tag.is_empty(), "empty tag");
+        debug_assert!(tag.is_ascii(), "non-ASCII tag: {:?}", tag);
+        debug_assert!(tag.len() <= u8::MAX as usize, "tag too long: {}", tag.len());
+        let Ok(tag_len) = u8::try_from(tag.len()) else {
+            return;
+        };
 
-            self.buf.push(tag_len);
-            self.buf.extend_from_slice(tag.as_bytes());
-            let value_len = value.len() as u64;
-            self.buf.extend_from_slice(&value_len.to_le_bytes());
-            self.buf.extend_from_slice(value);
-        }
-        
+        self.buf.push(tag_len);
+        self.buf.extend_from_slice(tag.as_bytes());
+        let value_len = value.len() as u64;
+        self.buf.extend_from_slice(&value_len.to_le_bytes());
+        self.buf.extend_from_slice(value);
+    }
+
     /// Encode a boolean presence flag (`0` or `1`).
     pub fn presence(&mut self, tag: &'static str, present: bool) {
         self.field(tag, &[u8::from(present)]);
@@ -184,7 +184,10 @@ impl<'a> Reader<'a> {
     }
 
     /// Verify the domain separator. Must be called before any `field`.
-    pub fn verify_domain(&mut self, expected: &'static [u8]) -> std::result::Result<(), DecodeError> {
+    pub fn verify_domain(
+        &mut self,
+        expected: &'static [u8],
+    ) -> std::result::Result<(), DecodeError> {
         let len_bytes = self.read_n(8)?;
         let len_arr: [u8; 8] = len_bytes
             .try_into()
@@ -199,11 +202,12 @@ impl<'a> Reader<'a> {
                 max: 256,
             });
         }
-        let domain_len = usize::try_from(domain_len_u64).map_err(|_| DecodeError::FieldTooLarge {
-            tag: "domain",
-            actual: domain_len_u64,
-            max: 256,
-        })?;
+        let domain_len =
+            usize::try_from(domain_len_u64).map_err(|_| DecodeError::FieldTooLarge {
+                tag: "domain",
+                actual: domain_len_u64,
+                max: 256,
+            })?;
 
         let domain = self.read_n(domain_len)?;
         if domain != expected {
@@ -622,42 +626,117 @@ impl ErrorCode {
 
     /// Every code this build recognizes.
     pub const ALL: &'static [ErrorCode] = &[
-        Self::BAD_FRAME_LENGTH, Self::UNKNOWN_FRAME_TYPE, Self::BAD_STREAM_ID,
-        Self::BAD_FLAGS, Self::BAD_TOKEN_LENGTH, Self::BAD_POP_LENGTH,
-        Self::BAD_BODY_LENGTH, Self::BAD_PAYLOAD_LENGTH, Self::BAD_KIND,
-        Self::OPEN_TOO_LARGE, Self::BAD_CHUNK, Self::BAD_CREDIT, Self::BAD_REASON,
-        Self::TRUNCATED, Self::TRUNCATED_TOKEN, Self::FRAME_TIMEOUT,
-        Self::IDLE_TIMEOUT, Self::READ_TIMEOUT, Self::WRITE_TIMEOUT,
-        Self::TLS_HANDSHAKE, Self::TLS_TIMEOUT, Self::TLS_POLICY, Self::TLS_CONFIG,
-        Self::TLS_NAME, Self::CERTIFICATE, Self::CERT_EXPIRED,
-        Self::CERT_NOT_YET_VALID, Self::CERT_WRONG_EKU, Self::CERT_MULTIPLE_SAN,
-        Self::EXPORTER, Self::SPIFFE_INVALID, Self::PEER_ID_MISMATCH,
-        Self::IDENTITY_POLICY, Self::LOCAL_ID_MISMATCH, Self::PRIVATE_KEY,
-        Self::CA_EMPTY, Self::CA_TRUST_FAILED, Self::CERT_RELOAD_FAILED,
-        Self::BAD_HELLO, Self::VERSION_MISMATCH, Self::HANDSHAKE_EOF,
-        Self::HANDSHAKE_TIMEOUT, Self::DUPLICATE_HELLO, Self::UNEXPECTED_OPEN,
-        Self::OVERLOADED, Self::UNKNOWN_STREAM, Self::STREAM_CLOSED,
-        Self::STREAM_LIMIT, Self::STREAM_ID_EXHAUSTED, Self::SEQ_EXHAUSTED,
-        Self::COUNTER_EXHAUSTED, Self::BAD_SEQUENCE, Self::FLOW_CONTROL,
-        Self::CREDIT_OVERRUN, Self::SEND_BUSY, Self::MAC_MISMATCH, Self::RESET,
-        Self::PEER_CLOSE, Self::PEER_ERROR, Self::PEER_EOF, Self::WRITER_EXITED,
-        Self::CONNECTION_CLOSED, Self::CONNECT_TIMEOUT, Self::SERVER_CLOSED,
-        Self::RATE_LIMIT, Self::PING_TIMEOUT, Self::UNSOLICITED_PONG,
-        Self::BACKPRESSURE, Self::LOCAL_ACCOUNTING, Self::LOCAL_DISPATCH,
-        Self::CLOCK, Self::BAD_CONFIG, Self::BAD_ADMISSION, Self::BAD_TIMEOUT,
-        Self::PAYLOAD_INVALID, Self::UNKNOWN_OPERATION, Self::UNKNOWN_MESSAGE_KIND,
-        Self::GRANT_REVOKED, Self::GRANT_EXPIRED, Self::GRANT_NOT_YET_VALID,
-        Self::GRANT_NOT_ACCEPTED, Self::GRANT_DEPTH_EXCEEDED,
-        Self::GRANT_WORKFLOW_MISMATCH, Self::GRANT_CAPABILITY_EXCEEDED,
-        Self::GRANT_LABEL_EXCEEDED, Self::EPOCH_STALE, Self::SIGNATURE_INVALID,
-        Self::POP_INVALID, Self::CHANNEL_BINDING_MISMATCH, Self::REPLAY,
-        Self::INPUT_DIGEST_MISMATCH, Self::RECEIPT_INVALID, Self::NOT_ENROLLED,
-        Self::OPERATOR_UNAUTHORIZED, Self::DENIED, Self::NEEDS_APPROVAL,
-        Self::BUDGET_EXCEEDED, Self::UNAVAILABLE, Self::UNKNOWN_OUTCOME,
-        Self::AEGIS_TIMEOUT, Self::INVALID, Self::BUSY, Self::CONFLICT,
-        Self::NO_TASK, Self::CLOSED, Self::AMBIGUOUS_ENDPOINT, Self::ERASED,
-        Self::UNABLE_TO_SATISFY_RECALL, Self::VERSION_MISMATCH_AEGIS,
-        Self::PROFILE_DEGRADED, Self::IDEMPOTENCY_CONFLICT,
+        Self::BAD_FRAME_LENGTH,
+        Self::UNKNOWN_FRAME_TYPE,
+        Self::BAD_STREAM_ID,
+        Self::BAD_FLAGS,
+        Self::BAD_TOKEN_LENGTH,
+        Self::BAD_POP_LENGTH,
+        Self::BAD_BODY_LENGTH,
+        Self::BAD_PAYLOAD_LENGTH,
+        Self::BAD_KIND,
+        Self::OPEN_TOO_LARGE,
+        Self::BAD_CHUNK,
+        Self::BAD_CREDIT,
+        Self::BAD_REASON,
+        Self::TRUNCATED,
+        Self::TRUNCATED_TOKEN,
+        Self::FRAME_TIMEOUT,
+        Self::IDLE_TIMEOUT,
+        Self::READ_TIMEOUT,
+        Self::WRITE_TIMEOUT,
+        Self::TLS_HANDSHAKE,
+        Self::TLS_TIMEOUT,
+        Self::TLS_POLICY,
+        Self::TLS_CONFIG,
+        Self::TLS_NAME,
+        Self::CERTIFICATE,
+        Self::CERT_EXPIRED,
+        Self::CERT_NOT_YET_VALID,
+        Self::CERT_WRONG_EKU,
+        Self::CERT_MULTIPLE_SAN,
+        Self::EXPORTER,
+        Self::SPIFFE_INVALID,
+        Self::PEER_ID_MISMATCH,
+        Self::IDENTITY_POLICY,
+        Self::LOCAL_ID_MISMATCH,
+        Self::PRIVATE_KEY,
+        Self::CA_EMPTY,
+        Self::CA_TRUST_FAILED,
+        Self::CERT_RELOAD_FAILED,
+        Self::BAD_HELLO,
+        Self::VERSION_MISMATCH,
+        Self::HANDSHAKE_EOF,
+        Self::HANDSHAKE_TIMEOUT,
+        Self::DUPLICATE_HELLO,
+        Self::UNEXPECTED_OPEN,
+        Self::OVERLOADED,
+        Self::UNKNOWN_STREAM,
+        Self::STREAM_CLOSED,
+        Self::STREAM_LIMIT,
+        Self::STREAM_ID_EXHAUSTED,
+        Self::SEQ_EXHAUSTED,
+        Self::COUNTER_EXHAUSTED,
+        Self::BAD_SEQUENCE,
+        Self::FLOW_CONTROL,
+        Self::CREDIT_OVERRUN,
+        Self::SEND_BUSY,
+        Self::MAC_MISMATCH,
+        Self::RESET,
+        Self::PEER_CLOSE,
+        Self::PEER_ERROR,
+        Self::PEER_EOF,
+        Self::WRITER_EXITED,
+        Self::CONNECTION_CLOSED,
+        Self::CONNECT_TIMEOUT,
+        Self::SERVER_CLOSED,
+        Self::RATE_LIMIT,
+        Self::PING_TIMEOUT,
+        Self::UNSOLICITED_PONG,
+        Self::BACKPRESSURE,
+        Self::LOCAL_ACCOUNTING,
+        Self::LOCAL_DISPATCH,
+        Self::CLOCK,
+        Self::BAD_CONFIG,
+        Self::BAD_ADMISSION,
+        Self::BAD_TIMEOUT,
+        Self::PAYLOAD_INVALID,
+        Self::UNKNOWN_OPERATION,
+        Self::UNKNOWN_MESSAGE_KIND,
+        Self::GRANT_REVOKED,
+        Self::GRANT_EXPIRED,
+        Self::GRANT_NOT_YET_VALID,
+        Self::GRANT_NOT_ACCEPTED,
+        Self::GRANT_DEPTH_EXCEEDED,
+        Self::GRANT_WORKFLOW_MISMATCH,
+        Self::GRANT_CAPABILITY_EXCEEDED,
+        Self::GRANT_LABEL_EXCEEDED,
+        Self::EPOCH_STALE,
+        Self::SIGNATURE_INVALID,
+        Self::POP_INVALID,
+        Self::CHANNEL_BINDING_MISMATCH,
+        Self::REPLAY,
+        Self::INPUT_DIGEST_MISMATCH,
+        Self::RECEIPT_INVALID,
+        Self::NOT_ENROLLED,
+        Self::OPERATOR_UNAUTHORIZED,
+        Self::DENIED,
+        Self::NEEDS_APPROVAL,
+        Self::BUDGET_EXCEEDED,
+        Self::UNAVAILABLE,
+        Self::UNKNOWN_OUTCOME,
+        Self::AEGIS_TIMEOUT,
+        Self::INVALID,
+        Self::BUSY,
+        Self::CONFLICT,
+        Self::NO_TASK,
+        Self::CLOSED,
+        Self::AMBIGUOUS_ENDPOINT,
+        Self::ERASED,
+        Self::UNABLE_TO_SATISFY_RECALL,
+        Self::VERSION_MISMATCH_AEGIS,
+        Self::PROFILE_DEGRADED,
+        Self::IDEMPOTENCY_CONFLICT,
         Self::IDEMPOTENCY_IN_FLIGHT,
     ];
 
@@ -802,44 +881,120 @@ impl ErrorCode {
     pub fn severity(self) -> Severity {
         use ErrorCode as E;
         match self {
-            E::TLS_HANDSHAKE | E::TLS_TIMEOUT | E::TLS_POLICY | E::TLS_CONFIG
-            | E::TLS_NAME | E::CERTIFICATE | E::CERT_EXPIRED | E::CERT_NOT_YET_VALID
-            | E::CERT_WRONG_EKU | E::CERT_MULTIPLE_SAN | E::EXPORTER
-            | E::SPIFFE_INVALID | E::PEER_ID_MISMATCH | E::IDENTITY_POLICY
-            | E::LOCAL_ID_MISMATCH | E::PRIVATE_KEY | E::CA_EMPTY | E::CA_TRUST_FAILED
-            | E::CERT_RELOAD_FAILED | E::PEER_CLOSE | E::PEER_ERROR | E::PEER_EOF
-            | E::WRITER_EXITED | E::CONNECTION_CLOSED | E::SERVER_CLOSED
-            | E::PING_TIMEOUT | E::LOCAL_ACCOUNTING | E::LOCAL_DISPATCH | E::CLOCK
-            | E::BAD_CONFIG | E::BAD_ADMISSION | E::BAD_TIMEOUT | E::HANDSHAKE_TIMEOUT
-            | E::BAD_HELLO | E::VERSION_MISMATCH | E::HANDSHAKE_EOF
-            | E::DUPLICATE_HELLO | E::UNEXPECTED_OPEN | E::MAC_MISMATCH => Severity::Fatal,
+            E::TLS_HANDSHAKE
+            | E::TLS_TIMEOUT
+            | E::TLS_POLICY
+            | E::TLS_CONFIG
+            | E::TLS_NAME
+            | E::CERTIFICATE
+            | E::CERT_EXPIRED
+            | E::CERT_NOT_YET_VALID
+            | E::CERT_WRONG_EKU
+            | E::CERT_MULTIPLE_SAN
+            | E::EXPORTER
+            | E::SPIFFE_INVALID
+            | E::PEER_ID_MISMATCH
+            | E::IDENTITY_POLICY
+            | E::LOCAL_ID_MISMATCH
+            | E::PRIVATE_KEY
+            | E::CA_EMPTY
+            | E::CA_TRUST_FAILED
+            | E::CERT_RELOAD_FAILED
+            | E::PEER_CLOSE
+            | E::PEER_ERROR
+            | E::PEER_EOF
+            | E::WRITER_EXITED
+            | E::CONNECTION_CLOSED
+            | E::SERVER_CLOSED
+            | E::PING_TIMEOUT
+            | E::LOCAL_ACCOUNTING
+            | E::LOCAL_DISPATCH
+            | E::CLOCK
+            | E::BAD_CONFIG
+            | E::BAD_ADMISSION
+            | E::BAD_TIMEOUT
+            | E::HANDSHAKE_TIMEOUT
+            | E::BAD_HELLO
+            | E::VERSION_MISMATCH
+            | E::HANDSHAKE_EOF
+            | E::DUPLICATE_HELLO
+            | E::UNEXPECTED_OPEN
+            | E::MAC_MISMATCH => Severity::Fatal,
 
-            E::IDLE_TIMEOUT | E::FRAME_TIMEOUT | E::READ_TIMEOUT | E::WRITE_TIMEOUT
-            | E::TRUNCATED | E::TRUNCATED_TOKEN | E::SEND_BUSY | E::OVERLOADED
-            | E::BACKPRESSURE | E::RATE_LIMIT | E::CONNECT_TIMEOUT
-            | E::UNSOLICITED_PONG | E::BUSY | E::UNAVAILABLE | E::UNKNOWN_OUTCOME
-            | E::CONFLICT | E::IDEMPOTENCY_IN_FLIGHT | E::AEGIS_TIMEOUT => Severity::Transient,
+            E::IDLE_TIMEOUT
+            | E::FRAME_TIMEOUT
+            | E::READ_TIMEOUT
+            | E::WRITE_TIMEOUT
+            | E::TRUNCATED
+            | E::TRUNCATED_TOKEN
+            | E::SEND_BUSY
+            | E::OVERLOADED
+            | E::BACKPRESSURE
+            | E::RATE_LIMIT
+            | E::CONNECT_TIMEOUT
+            | E::UNSOLICITED_PONG
+            | E::BUSY
+            | E::UNAVAILABLE
+            | E::UNKNOWN_OUTCOME
+            | E::CONFLICT
+            | E::IDEMPOTENCY_IN_FLIGHT
+            | E::AEGIS_TIMEOUT => Severity::Transient,
 
-            E::GRANT_REVOKED | E::GRANT_EXPIRED | E::GRANT_NOT_YET_VALID
-            | E::GRANT_NOT_ACCEPTED | E::EPOCH_STALE | E::SIGNATURE_INVALID
-            | E::POP_INVALID | E::CHANNEL_BINDING_MISMATCH | E::REPLAY
-            | E::RECEIPT_INVALID | E::NOT_ENROLLED | E::OPERATOR_UNAUTHORIZED
-            | E::NEEDS_APPROVAL | E::AMBIGUOUS_ENDPOINT
-            | E::UNABLE_TO_SATISFY_RECALL | E::VERSION_MISMATCH_AEGIS
+            E::GRANT_REVOKED
+            | E::GRANT_EXPIRED
+            | E::GRANT_NOT_YET_VALID
+            | E::GRANT_NOT_ACCEPTED
+            | E::EPOCH_STALE
+            | E::SIGNATURE_INVALID
+            | E::POP_INVALID
+            | E::CHANNEL_BINDING_MISMATCH
+            | E::REPLAY
+            | E::RECEIPT_INVALID
+            | E::NOT_ENROLLED
+            | E::OPERATOR_UNAUTHORIZED
+            | E::NEEDS_APPROVAL
+            | E::AMBIGUOUS_ENDPOINT
+            | E::UNABLE_TO_SATISFY_RECALL
+            | E::VERSION_MISMATCH_AEGIS
             | E::PROFILE_DEGRADED => Severity::Recoverable,
 
-            E::BAD_FRAME_LENGTH | E::UNKNOWN_FRAME_TYPE | E::BAD_STREAM_ID
-            | E::BAD_FLAGS | E::BAD_TOKEN_LENGTH | E::BAD_POP_LENGTH
-            | E::BAD_BODY_LENGTH | E::BAD_PAYLOAD_LENGTH | E::BAD_KIND
-            | E::OPEN_TOO_LARGE | E::BAD_CHUNK | E::BAD_CREDIT | E::BAD_REASON
-            | E::UNKNOWN_STREAM | E::STREAM_CLOSED | E::STREAM_LIMIT
-            | E::STREAM_ID_EXHAUSTED | E::SEQ_EXHAUSTED | E::COUNTER_EXHAUSTED
-            | E::BAD_SEQUENCE | E::FLOW_CONTROL | E::CREDIT_OVERRUN | E::RESET
-            | E::PAYLOAD_INVALID | E::UNKNOWN_OPERATION | E::UNKNOWN_MESSAGE_KIND
-            | E::GRANT_CAPABILITY_EXCEEDED | E::GRANT_LABEL_EXCEEDED
-            | E::GRANT_WORKFLOW_MISMATCH | E::GRANT_DEPTH_EXCEEDED
-            | E::INPUT_DIGEST_MISMATCH | E::DENIED | E::BUDGET_EXCEEDED
-            | E::INVALID | E::NO_TASK | E::CLOSED | E::ERASED
+            E::BAD_FRAME_LENGTH
+            | E::UNKNOWN_FRAME_TYPE
+            | E::BAD_STREAM_ID
+            | E::BAD_FLAGS
+            | E::BAD_TOKEN_LENGTH
+            | E::BAD_POP_LENGTH
+            | E::BAD_BODY_LENGTH
+            | E::BAD_PAYLOAD_LENGTH
+            | E::BAD_KIND
+            | E::OPEN_TOO_LARGE
+            | E::BAD_CHUNK
+            | E::BAD_CREDIT
+            | E::BAD_REASON
+            | E::UNKNOWN_STREAM
+            | E::STREAM_CLOSED
+            | E::STREAM_LIMIT
+            | E::STREAM_ID_EXHAUSTED
+            | E::SEQ_EXHAUSTED
+            | E::COUNTER_EXHAUSTED
+            | E::BAD_SEQUENCE
+            | E::FLOW_CONTROL
+            | E::CREDIT_OVERRUN
+            | E::RESET
+            | E::PAYLOAD_INVALID
+            | E::UNKNOWN_OPERATION
+            | E::UNKNOWN_MESSAGE_KIND
+            | E::GRANT_CAPABILITY_EXCEEDED
+            | E::GRANT_LABEL_EXCEEDED
+            | E::GRANT_WORKFLOW_MISMATCH
+            | E::GRANT_DEPTH_EXCEEDED
+            | E::INPUT_DIGEST_MISMATCH
+            | E::DENIED
+            | E::BUDGET_EXCEEDED
+            | E::INVALID
+            | E::NO_TASK
+            | E::CLOSED
+            | E::ERASED
             | E::IDEMPOTENCY_CONFLICT => Severity::Terminal,
 
             _ => Severity::Fatal,
@@ -1291,137 +1446,3 @@ pub fn error(code: ErrorCode, detail: impl Into<String>) -> WireError {
 
 /// Standard workspace result alias using `WireError`.
 pub type Result<T> = std::result::Result<T, WireError>;
-
-
-
-
-// pub const MAX_REASON_BYTES: usize = 128;
-
-// // ══════════════════════════════════════════════════════════════════════════
-// // Edge helpers: gRPC status, safe text, close reason
-// // ══════════════════════════════════════════════════════════════════════════
-
-// /// gRPC-style status. Used by callers to decide retry, surface to end users,
-// /// and map to HTTP/gRPC status at the FFI boundary.
-// ///
-// /// **Derived from `WireError::severity()`** — never stored on the error.
-// /// This is why it cannot drift from the frozen code table.
-// #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-// pub enum Status {
-//     Ok,
-//     Cancelled,
-//     InvalidArgument,
-//     DeadlineExceeded,
-//     NotFound,
-//     ResourceExhausted,
-//     Aborted,
-//     OutOfRange,
-//     Unimplemented,
-//     Internal,
-//     Unavailable,
-//     Unauthenticated,
-//     FailedPrecondition,
-// }
-
-// impl Status {
-//     /// Stable wire string (do not change without a version bump).
-//     pub fn as_str(self) -> &'static str {
-//         match self {
-//             Self::Ok => "OK",
-//             Self::Cancelled => "CANCELLED",
-//             Self::InvalidArgument => "INVALID_ARGUMENT",
-//             Self::DeadlineExceeded => "DEADLINE_EXCEEDED",
-//             Self::NotFound => "NOT_FOUND",
-//             Self::ResourceExhausted => "RESOURCE_EXHAUSTED",
-//             Self::Aborted => "ABORTED",
-//             Self::OutOfRange => "OUT_OF_RANGE",
-//             Self::Unimplemented => "UNIMPLEMENTED",
-//             Self::Internal => "INTERNAL",
-//             Self::Unavailable => "UNAVAILABLE",
-//             Self::Unauthenticated => "UNAUTHENTICATED",
-//             Self::FailedPrecondition => "FAILED_PRECONDITION",
-//         }
-//     }
-// }
-
-// impl WireError {
-//     /// gRPC-style status, derived from `ErrorCode::severity()`.
-//     /// One source of truth: the frozen code table.
-//     pub fn grpc_status(&self) -> Status {
-//         match self.severity() {
-//             Severity::Transient => Status::Unavailable,
-//             Severity::Recoverable => Status::FailedPrecondition,
-//             Severity::Terminal => Status::InvalidArgument,
-//             Severity::Fatal => Status::Internal,
-//         }
-//     }
-
-//     /// Wire-ready reason string for `CLOSE` / `CANCEL` frames.
-//     pub fn close_reason(&self) -> String {
-//         safe_text(&self.to_string(), MAX_REASON_BYTES)
-//     }
-// }
-
-
-// // ══════════════════════════════════════════════════════════════════════════
-// // Deprecated: AegisError shim (migration only)
-// // ══════════════════════════════════════════════════════════════════════════
-
-// /// Legacy error type. **Do not use in new code.** Kept only so existing
-// /// callers can compile while migrating to [`WireError`].
-// ///
-// /// Migration map:
-// /// - `AegisError::caller(c, d)` → `WireError::msg(ErrorCode::INVALID, d)`
-// /// - `AegisError::stream(c, d, Status::Unavailable)` → `WireError::msg(ErrorCode::UNAVAILABLE, d)`
-// /// - `AegisError::transport(..)` → `WireError::msg(ErrorCode::CONNECTION_CLOSED, d)`
-// /// - `AegisError::protocol(..)` → `WireError::msg(ErrorCode::PAYLOAD_INVALID, d)`
-// /// 
-// /// 
-// /// 
-// /// 
-// #[deprecated(note = "use WireError; see From<AegisError> for WireError")]
-// #[derive(Debug, Clone)]
-// pub struct AegisError {
-//     pub code: String,
-//     pub detail: String,
-//     pub status: Status,
-//     pub scope: Scope,
-//     pub notify: bool,
-//     pub retryable: bool,
-// }
-
-// #[deprecated(note = "use WireError")]
-// #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-// pub enum Scope {
-//     Caller,
-//     Stream,
-//     Transport,
-// }
-
-// impl From<AegisError> for WireError {
-//     fn from(e: AegisError) -> Self {
-//         // Best-effort mapping from gRPC status → frozen ErrorCode.
-//         let code = match e.status {
-//             Status::Cancelled | Status::InvalidArgument | Status::OutOfRange => {
-//                 ErrorCode::INVALID
-//             }
-//             Status::DeadlineExceeded => ErrorCode::AEGIS_TIMEOUT,
-//             Status::NotFound => ErrorCode::NO_TASK,
-//             Status::ResourceExhausted => ErrorCode::RATE_LIMIT,
-//             Status::Aborted => ErrorCode::RESET,
-//             Status::Unimplemented => ErrorCode::UNKNOWN_OPERATION,
-//             Status::Internal => ErrorCode::LOCAL_DISPATCH,
-//             Status::Unavailable => ErrorCode::UNAVAILABLE,
-//             Status::Unauthenticated => ErrorCode::OPERATOR_UNAUTHORIZED,
-//             Status::FailedPrecondition => ErrorCode::NEEDS_APPROVAL,
-//             Status::Ok => ErrorCode::INVALID,
-//         };
-//         // Preserve the original string code in the detail for debugging.
-//         let detail = if e.detail.is_empty() {
-//             e.code
-//         } else {
-//             format!("{}: {}", e.code, e.detail)
-//         };
-//         WireError::msg(code, detail)
-//     }
-// }
