@@ -392,6 +392,18 @@ pub fn decode_all<T: Decode>(bytes: &[u8]) -> std::result::Result<T, DecodeError
     Ok(v)
 }
 
+/// Decode a complete message, enforcing a maximum frame size.
+/// Use this for anything a peer sent.
+pub fn decode_bounded<T: Decode>(bytes: &[u8], max: usize) -> std::result::Result<T, DecodeError> {
+    if bytes.len() > max {
+        return Err(DecodeError::FieldTooLarge {
+            tag: "frame",
+            actual: bytes.len() as u64,
+            max: max as u64,
+        });
+    }
+    decode_all(bytes)
+}
 // ══════════════════════════════════════════════════════════════════════════
 // Limits & Sanitizer
 // ══════════════════════════════════════════════════════════════════════════

@@ -20,7 +20,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use aegis_types::error::{
-    Canonical, ErrorCode, MAX_ERROR_FRAME, MAX_MESSAGE, Result, WireError, decode_all, safe_text,
+    Canonical, ErrorCode, MAX_ERROR_FRAME, MAX_MESSAGE, MIN_ERROR_FRAME, Result, WireError,
+    decode_bounded, safe_text,
 };
 use bytes::{BufMut, Bytes, BytesMut};
 
@@ -243,7 +244,7 @@ impl FrameRegistry {
             FrameSpec {
                 type_id: FrameType::Error as u8,
                 name: "ERROR",
-                min_body: 0,
+                min_body: MIN_ERROR_FRAME,
                 max_body: MAX_ERROR_FRAME,
                 min_token: 0,
                 max_token: 0,
@@ -834,14 +835,7 @@ pub fn make_error(err: &WireError) -> Frame {
 
 /// Parse an `ERROR` frame body into a [`WireError`].
 pub fn parse_error_body(body: &[u8]) -> Result<WireError> {
-    if body.len() > MAX_ERROR_FRAME {
-        return Err(WireError::length(
-            ErrorCode::BAD_BODY_LENGTH,
-            body.len() as u64,
-            MAX_ERROR_FRAME as u64,
-        ));
-    }
-    decode_all::<WireError>(body).map_err(WireError::from)
+    decode_bounded::<WireError>(body, MAX_ERROR_FRAME).map_err(WireError::from)
 }
 
 /// Parse a `CANCEL` / `CLOSE` reason body.

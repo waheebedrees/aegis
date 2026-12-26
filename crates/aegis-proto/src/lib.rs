@@ -9,5 +9,6 @@
     )
 )]
 
+pub mod codec;
 ///  frame wire
 pub mod frame;

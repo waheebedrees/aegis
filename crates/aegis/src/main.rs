@@ -1,3 +1,6 @@
-//! aegis-main
+use std::io::Result;
 
-fn main() {}
+#[tokio::main]
+async fn main() -> Result<()> {
+    Ok(())
+}
