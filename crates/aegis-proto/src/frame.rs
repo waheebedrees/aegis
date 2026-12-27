@@ -125,6 +125,7 @@ impl FrameType {
 }
 
 /// Frame validation registry.
+#[derive(Clone)]
 pub struct FrameRegistry {
     specs: Arc<HashMap<u8, FrameSpec>>,
 }

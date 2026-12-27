@@ -522,6 +522,7 @@ impl ErrorCode {
     pub const IDLE_TIMEOUT: Self = Self(0x0204);
     pub const READ_TIMEOUT: Self = Self(0x0205);
     pub const WRITE_TIMEOUT: Self = Self(0x0206);
+    pub const READ_CLOSED: Self = Self(0x0207);
 
     // ── 0x03xx: TLS ──
     pub const TLS_HANDSHAKE: Self = Self(0x0301);
@@ -565,9 +566,10 @@ impl ErrorCode {
     pub const BAD_SEQUENCE: Self = Self(0x0607);
     pub const FLOW_CONTROL: Self = Self(0x0608);
     pub const CREDIT_OVERRUN: Self = Self(0x0609);
-    pub const SEND_BUSY: Self = Self(0x060a);
-    pub const MAC_MISMATCH: Self = Self(0x060b);
-    pub const RESET: Self = Self(0x060c);
+    pub const CREDIT_TIMEOUT: Self = Self(0x060a);
+    pub const SEND_BUSY: Self = Self(0x060b);
+    pub const MAC_MISMATCH: Self = Self(0x060c);
+    pub const RESET: Self = Self(0x060d);
 
     // ── 0x07xx: Connection ──
     pub const PEER_CLOSE: Self = Self(0x0701);
@@ -589,6 +591,7 @@ impl ErrorCode {
     pub const BAD_CONFIG: Self = Self(0x0804);
     pub const BAD_ADMISSION: Self = Self(0x0805);
     pub const BAD_TIMEOUT: Self = Self(0x0806);
+    pub const INTERNAL: Self = Self(0x0807);
 
     // ── 0x09xx: Protocol ──
     pub const PAYLOAD_INVALID: Self = Self(0x0901);

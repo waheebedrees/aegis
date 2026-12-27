@@ -29,7 +29,7 @@ pub struct FrameReader<R> {
 }
 
 impl<R: AsyncRead + Unpin> FrameReader<R> {
-    fn new(reader: R, registry: FrameRegistry) -> Self {
+    pub fn new(reader: R, registry: FrameRegistry) -> Self {
         Self {
             reader,
             registry,
@@ -106,7 +106,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         Ok(None)
     }
 
-    async fn read_frame(
+    pub async fn read_frame(
         &mut self,
         idle_timeout: Option<Duration>,
         frame_timeout: Option<Duration>,
@@ -236,7 +236,7 @@ async fn write_loop<W: AsyncWrite + Unpin>(
 }
 
 impl FrameWriter {
-    fn new<W>(
+    pub fn new<W>(
         io: W,
         registry: FrameRegistry,
         queue: usize,

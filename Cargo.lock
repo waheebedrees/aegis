@@ -39,6 +39,7 @@ dependencies = [
  "aegis-crypto",
  "aegis-types",
  "bytes",
+ "getrandom 0.2.17",
  "tokio",
  "tokio-util",
  "zeroize",

@@ -13,6 +13,7 @@ bytes.workspace = true
 tokio = { workspace = true, features = ["io-util", "time", "sync", "macros"] }
 tokio-util.workspace = true
 zeroize.workspace = true
+getrandom.workspace = true  
 
 [lints]
 workspace = true
