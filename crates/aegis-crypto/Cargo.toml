@@ -6,7 +6,24 @@ rust-version = { workspace = true }
 license      = { workspace = true }
 publish      = { workspace = true }
 
+
+[features]
+default = []
+tls = ["dep:rustls", "dep:tokio", "dep:tokio-rustls"]
+
 [dependencies]
+aegis-types.workspace = true 
+
+hmac.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
+rustls = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["io-util", "time"], optional = true }
+tokio-rustls = { workspace = true, optional = true }
 
 [lints]
 workspace = true
+
+
+
+

@@ -569,7 +569,10 @@ impl ErrorCode {
     pub const CREDIT_TIMEOUT: Self = Self(0x060a);
     pub const SEND_BUSY: Self = Self(0x060b);
     pub const MAC_MISMATCH: Self = Self(0x060c);
+    pub const VERIFY_FAILED: Self = Self(0x060d);
     pub const RESET: Self = Self(0x060d);
+    pub const OPEN_TIMEOUT: Self = Self(0x060d);
+    pub const ACCEPT_TIMEOUT: Self = Self(0x060d);
 
     // ── 0x07xx: Connection ──
     pub const PEER_CLOSE: Self = Self(0x0701);
@@ -1364,6 +1367,13 @@ impl WireError {
         Self {
             code,
             detail: ErrorDetail::Code { raw },
+        }
+    }
+
+    pub fn caller(message: impl Into<String>) -> Self {
+        Self {
+            code: ErrorCode::INTERNAL,
+            detail: ErrorDetail::message(message),
         }
     }
 }
