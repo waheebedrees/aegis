@@ -11,7 +11,7 @@ use crate::frame::{
     FIXED_OVERHEAD, Frame, FrameRegistry, FrameSpec, HEADER_LEN, MAX_FRAME_BYTES, PROLOGUE_LEN,
     decode_tail, encode_frame,
 };
-use aegis_types::error::{ErrorCode, WireError};
+use aegis_types::error::{AegisError, ErrorCode};
 
 /// Outcome of a single `read_frame` call.
 pub enum RecvOutcome {
@@ -41,7 +41,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         buf: &mut [u8],
         deadline: Option<Instant>,
         at_frame_boundary: bool,
-    ) -> Result<Option<&'static str>, WireError> {
+    ) -> Result<Option<&'static str>, AegisError> {
         let mut read = 0usize;
         while read < buf.len() {
             let fut = self.reader.read(&mut buf[read..]);
@@ -55,7 +55,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                             return Ok(self.closed);
                         }
                         self.closed = Some("frame_timeout");
-                        return Err(WireError::msg(
+                        return Err(AegisError::msg(
                             ErrorCode::FRAME_TIMEOUT,
                             format!("{read}/ {}", buf.len()),
                         ));
@@ -68,7 +68,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                                 return Ok(self.closed);
                             }
                             self.closed = Some("frame_timeout");
-                            return Err(WireError::msg(
+                            return Err(AegisError::msg(
                                 ErrorCode::FRAME_TIMEOUT,
                                 format!("{read}/ {}", buf.len()),
                             ));
@@ -84,7 +84,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                         return Ok(self.closed);
                     }
                     self.closed = Some("protocol");
-                    return Err(WireError::msg(
+                    return Err(AegisError::msg(
                         ErrorCode::TRUNCATED,
                         format!("{read}/ {}", buf.len()),
                     ));
@@ -92,7 +92,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
                 Ok(n) => read += n,
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
                     self.closed = Some("unexpected_eof");
-                    return Err(WireError::msg(
+                    return Err(AegisError::msg(
                         ErrorCode::PEER_EOF,
                         "peer closed without TLS close_notify",
                     ));
@@ -111,7 +111,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         idle_timeout: Option<Duration>,
         frame_timeout: Option<Duration>,
         max_payload: usize,
-    ) -> Result<RecvOutcome, WireError> {
+    ) -> Result<RecvOutcome, AegisError> {
         if let Some(reason) = self.closed {
             return Ok(RecvOutcome::Closed(reason));
         }
@@ -126,7 +126,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
         let limit = max_payload.min(MAX_FRAME_BYTES);
         if !(FIXED_OVERHEAD..=limit).contains(&payload_len) {
             self.closed = Some("protocol");
-            return Err(WireError::msg(
+            return Err(AegisError::msg(
                 ErrorCode::BAD_PAYLOAD_LENGTH,
                 payload_len.to_string(),
             ));
@@ -187,7 +187,7 @@ pub struct WriteJob {
     pub frame: Frame,
     pub timeout: Option<Duration>,
 
-    pub replay: oneshot::Sender<Result<(), WireError>>,
+    pub replay: oneshot::Sender<Result<(), AegisError>>,
 }
 
 pub struct FrameWriter {
@@ -215,8 +215,8 @@ async fn write_loop<W: AsyncWrite + Unpin>(
                 .await
                 {
                     Ok(Ok(())) => Ok(()),
-                    Ok(Err(e)) => Err(WireError::msg(ErrorCode::WRITER_EXITED, e.to_string())),
-                    Err(_) => Err(WireError::bare(ErrorCode::WRITE_TIMEOUT)),
+                    Ok(Err(e)) => Err(AegisError::msg(ErrorCode::WRITER_EXITED, e.to_string())),
+                    Err(_) => Err(AegisError::bare(ErrorCode::WRITE_TIMEOUT)),
                 }
             }
             Err(e) => Err(e),
@@ -259,9 +259,9 @@ impl FrameWriter {
         &self,
         frame: &Frame,
         timeout: Option<Duration>,
-    ) -> Result<(), WireError> {
+    ) -> Result<(), AegisError> {
         if self.is_closed() {
-            return Err(WireError::bare(ErrorCode::WRITER_EXITED));
+            return Err(AegisError::bare(ErrorCode::WRITER_EXITED));
         }
         let (replay, rx) = oneshot::channel();
 
@@ -272,9 +272,9 @@ impl FrameWriter {
                 replay,
             })
             .await
-            .map_err(|_| WireError::bare(ErrorCode::WRITER_EXITED))?;
+            .map_err(|_| AegisError::bare(ErrorCode::WRITER_EXITED))?;
         rx.await
-            .map_err(|_| WireError::bare(ErrorCode::WRITER_EXITED))?
+            .map_err(|_| AegisError::bare(ErrorCode::WRITER_EXITED))?
     }
 
     pub async fn shutdown(&self, timeout: Duration) {
@@ -292,7 +292,7 @@ pub trait DynFrameWriter: Send + Sync {
         &'a self,
         frame: &'a Frame,
         timeout: Option<Duration>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), WireError>> + Send + 'a>>;
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AegisError>> + Send + 'a>>;
 
     fn shutdown_boxed<'a>(
         &'a self,
@@ -317,7 +317,7 @@ impl DynFrameWriter for FrameWriter {
         &'a self,
         frame: &'a Frame,
         timeout: Option<Duration>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), WireError>> + Send + 'a>>
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), AegisError>> + Send + 'a>>
     {
         Box::pin(self.write_frame(frame, timeout))
     }

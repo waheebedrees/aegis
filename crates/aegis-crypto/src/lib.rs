@@ -1,21 +1,3 @@
-// To reach the theoretical minimum attack surface for a Rust cryptographic and mTLS library, we must eliminate not only memory-safety and logic bugs in our own code, but also **third-party parser dependencies, dynamic heap allocations during packet processing, hash-table collision surfaces, unauthenticated payload reads, and dynamic error strings**.
-// This version (**v0.7**) makes seven structural changes over v0.6:
-// 1. **Zero External X.509, ASN.1, or PEM Crates (`x509-parser`, `nom`, and `rustls-pemfile` Removed)**
-//    Replaces ~15,000+ lines of general-purpose ASN.1/PEM parser dependencies with a ~200-line, non-recursive, zero-allocation, canonical DER X.509 v3 SVID verifier (`der` module) and a bounded RFC 7468 decoder. It enforces exact byte-for-byte `AlgorithmIdentifier` equality between `Certificate` and `TBSCertificate` (blocking algorithm-substitution attacks), forbids trailing bytes at every nesting level, and rejects non-minimal DER length encodings.
-// 2. **Zero-Allocation, HashDoS-Immune Stream Table (`DirectionalSession`)**
-//    Replaces `BTreeMap` with a fixed-capacity, sorted L1-cache-resident array (`Box<[StreamCursor; MAX_TRACKED_STREAMS]>`). Lookups use binary search (**at most 10 comparisons** for 1,024 streams), making `DirectionalSession` 100% immune to hash-flooding (`HashDoS`) and performing **zero heap allocations** after session creation.
-// 3. **Pre-Payload Header Gate & Built-In Bounded Frame I/O (`precheck_recv_header`, `read_chunk`, `write_chunk`)**
-//    Validates `stream_id != 0`, `declared_len <= MAX_CHUNK_BYTES`, and exact sequence number (`seq == expected_seq`) **before** a single payload byte is read from the network or hashed.
-// 4. **Stack-Only, Parse-Don't-Validate `SpiffeId`**
-//    Replaces heap-allocated `String` and `BTreeSet<String>` in the authorization path with a `Copy`, fixed-size stack type (`SpiffeId`) that cannot represent an unvalidated URI.
-// 5. **Zero Dynamic Error Strings (Anti-Oracle / Anti-Log-Injection)**
-//    Every `AegisError` returned by this crate uses only static `&'static str` codes and static `&'static str` descriptions. Peer-supplied bytes, certificate fields, and internal state are never formatted into errors or logs.
-// 6. **FIPS-Style Power-On Self-Test (`selftest`) & Continuous Key-Separation Check**
-//    Automatically verifies HKDF-SHA256 and stream HMAC against golden Known-Answer Tests (KATs) before endpoint initialization, and verifies that derived `channel_binding`, `c2s`, and `s2c` keys are non-zero and mutually distinct.
-// 7. **Redundant Fault-Resistant Verification**
-//    Verifies both the sequence invariant and the constant-time HMAC tag across a compiler `black_box` barrier before advancing stream state.
-// ---
-
 //! Aegis v0.7 ultra-minimal attack-surface key schedule, stateful frame
 //! authentication, canonical DER X.509 v3 SVID verifier, and SPIFFE mTLS 1.3.
 //!
@@ -41,8 +23,8 @@
 )]
 use hmac::{Hmac, Mac};
 use sha2::Sha256;
-use std::fmt;
 use std::hint::black_box;
+use std::{fmt, sync::Arc};
 use zeroize::Zeroize;
 type HmacSha256 = Hmac<Sha256>;
 /// SHA-256 digest length in bytes.
@@ -72,7 +54,7 @@ const PURPOSE_STREAM_S2C: &[u8] = b"stream-ikm-s2c";
 const MAX_INFO_LEN: usize = 518;
 const MAX_SALT_LEN: usize = 272;
 
-use aegis_types::error::{ErrorCode, WireError};
+use aegis_types::error::{AegisError, ErrorCode};
 
 #[derive(Clone)]
 struct StackBuf<const N: usize> {
@@ -86,28 +68,28 @@ impl<const N: usize> StackBuf<N> {
             len: 0,
         }
     }
-    fn push(&mut self, byte: u8) -> Result<(), WireError> {
+    fn push(&mut self, byte: u8) -> Result<(), AegisError> {
         let next = self
             .len
             .checked_add(1)
-            .ok_or_else(|| WireError::caller("BUFFER_OVERFLOW"))?;
+            .ok_or_else(|| AegisError::caller("BUFFER_OVERFLOW"))?;
         let slot = self
             .buf
             .get_mut(self.len)
-            .ok_or_else(|| WireError::caller("BUFFER_OVERFLOW"))?;
+            .ok_or_else(|| AegisError::caller("BUFFER_OVERFLOW"))?;
         *slot = byte;
         self.len = next;
         Ok(())
     }
-    fn extend(&mut self, data: &[u8]) -> Result<(), WireError> {
+    fn extend(&mut self, data: &[u8]) -> Result<(), AegisError> {
         let end = self
             .len
             .checked_add(data.len())
-            .ok_or_else(|| WireError::caller("BUFFER_OVERFLOW"))?;
+            .ok_or_else(|| AegisError::caller("BUFFER_OVERFLOW"))?;
         let dst = self
             .buf
             .get_mut(self.len..end)
-            .ok_or_else(|| WireError::caller("BUFFER_OVERFLOW"))?;
+            .ok_or_else(|| AegisError::caller("BUFFER_OVERFLOW"))?;
         dst.copy_from_slice(data);
         self.len = end;
         Ok(())
@@ -135,7 +117,7 @@ pub fn ct_eq(lhs: &[u8], rhs: &[u8]) -> bool {
     black_box(diff) == 0
 }
 /// Non-clonable, Debug-redacted, drop-zeroized secret wrapper.
-pub struct Secret<T: Zeroize>(pub(crate) T);
+pub struct Secret<T: Zeroize>(pub T);
 
 impl<T: Zeroize> Secret<T> {
     /// Wrap a secret value for automatic drop-time zeroization.
@@ -166,8 +148,8 @@ impl<T: Zeroize> fmt::Debug for Secret<T> {
 }
 /// Owned 32-byte secret buffer.
 pub type Secret32 = Secret<[u8; SECRET_LENGTH]>;
-fn new_hmac(key: &[u8]) -> Result<HmacSha256, WireError> {
-    HmacSha256::new_from_slice(key).map_err(|_| WireError::caller("HMAC_INIT_FAILED"))
+fn new_hmac(key: &[u8]) -> Result<HmacSha256, AegisError> {
+    HmacSha256::new_from_slice(key).map_err(|_| AegisError::caller("HMAC_INIT_FAILED"))
 }
 fn finalize_hmac(mac: HmacSha256, dst: &mut [u8; HASH_LEN]) {
     let mut digest = mac.finalize().into_bytes();
@@ -175,7 +157,7 @@ fn finalize_hmac(mac: HmacSha256, dst: &mut [u8; HASH_LEN]) {
     digest.as_mut_slice().zeroize();
 }
 /// RFC 5869 `HKDF-Extract` using SHA-256.
-pub fn hkdf_extract(ikm: &[u8], salt: Option<&[u8]>) -> Result<Secret32, WireError> {
+pub fn hkdf_extract(ikm: &[u8], salt: Option<&[u8]>) -> Result<Secret32, AegisError> {
     let zero_salt = [0u8; HASH_LEN];
     let mut mac = new_hmac(salt.unwrap_or(&zero_salt))?;
     mac.update(ikm);
@@ -183,25 +165,25 @@ pub fn hkdf_extract(ikm: &[u8], salt: Option<&[u8]>) -> Result<Secret32, WireErr
     finalize_hmac(mac, &mut prk.0);
     Ok(prk)
 }
-fn validate_hkdf(prk: &[u8], length: usize) -> Result<(), WireError> {
+fn validate_hkdf(prk: &[u8], length: usize) -> Result<(), AegisError> {
     if prk.len() < HASH_LEN {
-        return Err(WireError::caller("HKDF_SHORT_PRK"));
+        return Err(AegisError::caller("HKDF_SHORT_PRK"));
     }
     if length > MAX_HKDF_OUTPUT {
-        return Err(WireError::caller("HKDF_LENGTH_EXCEEDED"));
+        return Err(AegisError::caller("HKDF_LENGTH_EXCEEDED"));
     }
     Ok(())
 }
 /// RFC 5869 `HKDF-Expand` into caller-supplied memory with zero heap allocations.
-pub fn hkdf_expand_into(prk: &[u8], info: &[u8], out: &mut [u8]) -> Result<(), WireError> {
+pub fn hkdf_expand_into(prk: &[u8], info: &[u8], out: &mut [u8]) -> Result<(), AegisError> {
     validate_hkdf(prk, out.len())?;
     let mut prev = Secret::new([0u8; HASH_LEN]);
     for (idx, chunk) in out.chunks_mut(HASH_LEN).enumerate() {
         let next_idx = idx
             .checked_add(1)
-            .ok_or_else(|| WireError::caller("HKDF_COUNTER"))?;
+            .ok_or_else(|| AegisError::caller("HKDF_COUNTER"))?;
         let counter =
-            u8::try_from(next_idx).map_err(|_| WireError::caller("HKDF_LENGTH_EXCEEDED"))?;
+            u8::try_from(next_idx).map_err(|_| AegisError::caller("HKDF_LENGTH_EXCEEDED"))?;
         let mut mac = new_hmac(prk)?;
         if idx != 0 {
             mac.update(&prev.0);
@@ -212,13 +194,13 @@ pub fn hkdf_expand_into(prk: &[u8], info: &[u8], out: &mut [u8]) -> Result<(), W
         let src = prev
             .0
             .get(..chunk.len())
-            .ok_or_else(|| WireError::caller("HKDF_SLICE"))?;
+            .ok_or_else(|| AegisError::caller("HKDF_SLICE"))?;
         chunk.copy_from_slice(src);
     }
     Ok(())
 }
 /// RFC 5869 `HKDF-Expand` returning a drop-zeroized heap buffer.
-pub fn hkdf_expand(prk: &[u8], info: &[u8], length: usize) -> Result<Secret<Vec<u8>>, WireError> {
+pub fn hkdf_expand(prk: &[u8], info: &[u8], length: usize) -> Result<Secret<Vec<u8>>, AegisError> {
     validate_hkdf(prk, length)?;
     let mut out = Secret::new(vec![0u8; length]);
     hkdf_expand_into(prk, info, &mut out.0)?;
@@ -227,15 +209,15 @@ pub fn hkdf_expand(prk: &[u8], info: &[u8], length: usize) -> Result<Secret<Vec<
 fn encode_session_info_stack(
     purpose: &[u8],
     alpn: &[u8],
-) -> Result<StackBuf<MAX_INFO_LEN>, WireError> {
+) -> Result<StackBuf<MAX_INFO_LEN>, AegisError> {
     let alpn_len = u8::try_from(alpn.len())
         .ok()
         .filter(|&n| n > 0)
-        .ok_or_else(|| WireError::caller("BAD_KDF_INFO"))?;
+        .ok_or_else(|| AegisError::caller("BAD_KDF_INFO"))?;
     let purpose_len = u8::try_from(purpose.len())
         .ok()
         .filter(|&n| n > 0)
-        .ok_or_else(|| WireError::caller("BAD_KDF_INFO"))?;
+        .ok_or_else(|| AegisError::caller("BAD_KDF_INFO"))?;
     let mut info = StackBuf::<MAX_INFO_LEN>::new();
     info.extend(PROTOCOL_NAME)?;
     info.push(KEY_SCHEDULE_VERSION)?;
@@ -246,7 +228,7 @@ fn encode_session_info_stack(
     Ok(info)
 }
 /// Encode structured `HKDF-Expand` info block.
-pub fn encode_session_info(purpose: &[u8], alpn: &[u8]) -> Result<Vec<u8>, WireError> {
+pub fn encode_session_info(purpose: &[u8], alpn: &[u8]) -> Result<Vec<u8>, AegisError> {
     Ok(encode_session_info_stack(purpose, alpn)?
         .as_slice()
         .to_vec())
@@ -259,6 +241,17 @@ pub enum Role {
     /// Accepting TLS server.
     Server,
 }
+
+impl Role {
+    /// The peer role for a local role.
+    pub const fn peer(self) -> Self {
+        match self {
+            Self::Client => Self::Server,
+            Self::Server => Self::Client,
+        }
+    }
+}
+
 /// Session secrets derived from the TLS 1.3 exporter.
 #[derive(Debug)]
 pub struct SessionSecrets {
@@ -292,19 +285,19 @@ impl SessionSecrets {
 pub fn derive_session_secrets(
     exporter_material: &[u8],
     alpn: &str,
-) -> Result<SessionSecrets, WireError> {
+) -> Result<SessionSecrets, AegisError> {
     if exporter_material.len() != SECRET_LENGTH {
-        return Err(WireError::caller("BAD_EXPORTER_LEN"));
+        return Err(AegisError::caller("BAD_EXPORTER_LEN"));
     }
     if alpn.is_empty() || alpn.len() > 255 || !alpn.is_ascii() {
-        return Err(WireError::caller("BAD_ALPN"));
+        return Err(AegisError::caller("BAD_ALPN"));
     }
     let alpn_b = alpn.as_bytes();
     let mut salt = StackBuf::<MAX_SALT_LEN>::new();
     salt.extend(SESSION_SALT_PREFIX)?;
     salt.extend(alpn_b)?;
     let prk = hkdf_extract(exporter_material, Some(salt.as_slice()))?;
-    let derive = |purpose: &[u8]| -> Result<Secret32, WireError> {
+    let derive = |purpose: &[u8]| -> Result<Secret32, AegisError> {
         let info = encode_session_info_stack(purpose, alpn_b)?;
         let mut out = Secret::new([0u8; SECRET_LENGTH]);
         hkdf_expand_into(prk.expose(), info.as_slice(), &mut out.0)?;
@@ -321,7 +314,7 @@ pub fn derive_session_secrets(
         || channel_binding.ct_eq(&stream_ikm_s2c)
         || stream_ikm_c2s.ct_eq(&stream_ikm_s2c)
     {
-        return Err(WireError::caller("KDF_INVARIANT_FAILED"));
+        return Err(AegisError::caller("KDF_INVARIANT_FAILED"));
     }
     Ok(SessionSecrets {
         channel_binding,
@@ -338,7 +331,7 @@ pub trait StreamSigner: Send + Sync {
         seq: u64,
         fin: bool,
         data: &[u8],
-    ) -> Result<[u8; STREAM_MAC_BYTES], WireError>;
+    ) -> Result<[u8; STREAM_MAC_BYTES], AegisError>;
     /// Verify a 32-byte HMAC tag in constant time with fault-resistant double check.
     fn verify(
         &self,
@@ -347,7 +340,7 @@ pub trait StreamSigner: Send + Sync {
         fin: bool,
         data: &[u8],
         mac: &[u8],
-    ) -> Result<(), WireError>;
+    ) -> Result<(), AegisError>;
 }
 /// Directional HMAC-SHA256 signer.
 #[derive(Debug)]
@@ -367,18 +360,18 @@ impl HmacStreamSigner {
         fin: bool,
         data: &[u8],
         out: &mut [u8; STREAM_MAC_BYTES],
-    ) -> Result<(), WireError> {
+    ) -> Result<(), AegisError> {
         if stream_id == 0 {
-            return Err(WireError::stream(ErrorCode::BAD_STREAM_ID, stream_id));
+            return Err(AegisError::stream(ErrorCode::BAD_STREAM_ID, stream_id));
         }
         if seq == u64::MAX {
-            return Err(WireError::stream(ErrorCode::SEQ_EXHAUSTED, stream_id));
+            return Err(AegisError::stream(ErrorCode::SEQ_EXHAUSTED, stream_id));
         }
         if data.len() > MAX_CHUNK_BYTES {
-            return Err(WireError::stream(ErrorCode::BAD_CHUNK, stream_id));
+            return Err(AegisError::stream(ErrorCode::BAD_CHUNK, stream_id));
         }
         let len_u32 = u32::try_from(data.len())
-            .map_err(|_| WireError::stream(ErrorCode::BAD_CHUNK, stream_id))?;
+            .map_err(|_| AegisError::stream(ErrorCode::BAD_CHUNK, stream_id))?;
         let mut mac = new_hmac(key.expose())?;
         mac.update(CHUNK_MAC_DOMAIN);
         mac.update(&stream_id.to_be_bytes());
@@ -397,7 +390,7 @@ impl StreamSigner for HmacStreamSigner {
         seq: u64,
         fin: bool,
         data: &[u8],
-    ) -> Result<[u8; STREAM_MAC_BYTES], WireError> {
+    ) -> Result<[u8; STREAM_MAC_BYTES], AegisError> {
         let mut tag = [0u8; STREAM_MAC_BYTES];
         Self::compute_into(&self.send_key, stream_id, seq, fin, data, &mut tag)?;
         Ok(tag)
@@ -409,9 +402,9 @@ impl StreamSigner for HmacStreamSigner {
         fin: bool,
         data: &[u8],
         mac_bytes: &[u8],
-    ) -> Result<(), WireError> {
+    ) -> Result<(), AegisError> {
         if mac_bytes.len() != STREAM_MAC_BYTES {
-            return Err(WireError::msg(ErrorCode::MAC_MISMATCH, "BAD_MAC_LEN"));
+            return Err(AegisError::msg(ErrorCode::MAC_MISMATCH, "BAD_MAC_LEN"));
         }
         let mut expected = Secret::new([0u8; STREAM_MAC_BYTES]);
         Self::compute_into(&self.recv_key, stream_id, seq, fin, data, &mut expected.0)?;
@@ -421,7 +414,7 @@ impl StreamSigner for HmacStreamSigner {
         if black_box(ok1 & ok2) {
             Ok(())
         } else {
-            Err(WireError::msg(
+            Err(AegisError::msg(
                 ErrorCode::VERIFY_FAILED,
                 "chunk authentication failed",
             ))
@@ -467,8 +460,8 @@ impl ChunkHeader {
     /// Decode and validate a 49-byte wire header.
     /// Rejects non-canonical `fin` bytes (`fin > 1`), `stream_id == 0`,
     /// `seq == u64::MAX`, and `payload_len > MAX_CHUNK_BYTES`.
-    pub fn decode(raw: &[u8; FRAME_HEADER_BYTES]) -> Result<Self, WireError> {
-        let bad = || WireError::msg(ErrorCode::BAD_FRAME_LENGTH, "malformed chunk header");
+    pub fn decode(raw: &[u8; FRAME_HEADER_BYTES]) -> Result<Self, AegisError> {
+        let bad = || AegisError::msg(ErrorCode::BAD_FRAME_LENGTH, "malformed chunk header");
         let sid_b: [u8; 4] = raw
             .get(0..4)
             .and_then(|s| s.try_into().ok())
@@ -561,11 +554,11 @@ impl FixedStreamTable {
         pos: Result<usize, usize>,
         next_seq: u64,
         fin: bool,
-    ) -> Result<(), WireError> {
+    ) -> Result<(), AegisError> {
         match pos {
             Ok(idx) => {
                 let slot = self.slots.get_mut(idx).ok_or_else(|| {
-                    WireError::msg(ErrorCode::INTERNAL, "INTERNAL_STATE: slot index error")
+                    AegisError::msg(ErrorCode::INTERNAL, "INTERNAL_STATE: slot index error")
                 })?;
                 slot.next_seq = next_seq;
                 slot.fin_seen = fin;
@@ -573,22 +566,22 @@ impl FixedStreamTable {
             }
             Err(insert_idx) => {
                 let new_len = self.len.checked_add(1).ok_or_else(|| {
-                    WireError::msg(ErrorCode::INTERNAL, "INTERNAL_STATE: table len overflow")
+                    AegisError::msg(ErrorCode::INTERNAL, "INTERNAL_STATE: table len overflow")
                 })?;
                 if new_len > MAX_TRACKED_STREAMS || insert_idx > self.len {
-                    return Err(WireError::msg(
+                    return Err(AegisError::msg(
                         ErrorCode::STREAM_LIMIT,
                         "TOO_MANY_STREAMS: stream table capacity reached",
                     ));
                 }
                 if insert_idx < self.len {
                     let dest_idx = insert_idx.checked_add(1).ok_or_else(|| {
-                        WireError::msg(ErrorCode::INTERNAL, "INTERNAL_STATE: shift overflow")
+                        AegisError::msg(ErrorCode::INTERNAL, "INTERNAL_STATE: shift overflow")
                     })?;
                     self.slots.copy_within(insert_idx..self.len, dest_idx);
                 }
                 let slot = self.slots.get_mut(insert_idx).ok_or_else(|| {
-                    WireError::msg(ErrorCode::INTERNAL, "INTERNAL_STATE: insert index error")
+                    AegisError::msg(ErrorCode::INTERNAL, "INTERNAL_STATE: insert index error")
                 })?;
                 *slot = StreamSlot {
                     stream_id,
@@ -602,15 +595,15 @@ impl FixedStreamTable {
     }
 }
 impl FixedStreamTable {
-    fn internal() -> WireError {
-        WireError::msg(
+    fn internal() -> AegisError {
+        AegisError::msg(
             ErrorCode::INTERNAL,
             "INTERNAL_STATE: stream table invariant",
         )
     }
     /// Remove all `fin_seen` slots, preserving sorted order.
     /// Called only when the table is at capacity; O(MAX_TRACKED_STREAMS).
-    fn compact(&mut self) -> Result<(), WireError> {
+    fn compact(&mut self) -> Result<(), AegisError> {
         let mut write = 0usize;
         for read in 0..self.len {
             let slot = *self.slots.get(read).ok_or_else(Self::internal)?;
@@ -633,9 +626,9 @@ impl FixedStreamTable {
         self.len = write;
         Ok(())
     }
-    fn precheck(&mut self, stream_id: u32) -> Result<(u64, Result<usize, usize>), WireError> {
+    fn precheck(&mut self, stream_id: u32) -> Result<(u64, Result<usize, usize>), AegisError> {
         if stream_id == 0 {
-            return Err(WireError::msg(
+            return Err(AegisError::msg(
                 ErrorCode::BAD_STREAM_ID,
                 "BAD_STREAM_ID: stream_id 0 is reserved",
             ));
@@ -644,7 +637,7 @@ impl FixedStreamTable {
         if let Ok(idx) = self.find(stream_id) {
             let slot = self.slots.get(idx).ok_or_else(Self::internal)?;
             if slot.fin_seen {
-                return Err(WireError::msg(
+                return Err(AegisError::msg(
                     ErrorCode::STREAM_CLOSED,
                     "STREAM_CLOSED: stream already finished",
                 ));
@@ -656,7 +649,7 @@ impl FixedStreamTable {
             self.compact()?;
         }
         if self.len >= MAX_TRACKED_STREAMS {
-            return Err(WireError::msg(
+            return Err(AegisError::msg(
                 ErrorCode::STREAM_LIMIT,
                 "TOO_MANY_STREAMS: stream table capacity reached",
             ));
@@ -689,23 +682,24 @@ impl DirectionalSession {
     pub const fn stateless(&self) -> &HmacStreamSigner {
         &self.signer
     }
+
     /// Fast O(log N) header pre-check before reading payload bytes from the socket.
-    pub fn precheck_recv_header(&mut self, header: &ChunkHeader) -> Result<usize, WireError> {
+    pub fn precheck_recv_header(&mut self, header: &ChunkHeader) -> Result<usize, AegisError> {
         let len_usize = usize::try_from(header.payload_len).map_err(|_| {
-            WireError::msg(
+            AegisError::msg(
                 ErrorCode::BAD_CHUNK,
                 "CHUNK_TOO_LARGE: invalid chunk length",
             )
         })?;
         if len_usize > MAX_CHUNK_BYTES {
-            return Err(WireError::msg(
+            return Err(AegisError::msg(
                 ErrorCode::BAD_CHUNK,
                 "CHUNK_TOO_LARGE: chunk exceeds MAX_CHUNK_BYTES",
             ));
         }
         let (expected_seq, _) = self.recv_table.precheck(header.stream_id)?;
         if header.seq != expected_seq {
-            return Err(WireError::msg(
+            return Err(AegisError::msg(
                 ErrorCode::BAD_SEQUENCE,
                 "SEQ_MISMATCH: unexpected or replayed sequence number",
             ));
@@ -718,10 +712,10 @@ impl DirectionalSession {
         stream_id: u32,
         fin: bool,
         data: &[u8],
-    ) -> Result<(u64, [u8; STREAM_MAC_BYTES]), WireError> {
+    ) -> Result<(u64, [u8; STREAM_MAC_BYTES]), AegisError> {
         let (seq, pos) = self.send_table.precheck(stream_id)?;
         let next_seq = seq.checked_add(1).ok_or_else(|| {
-            WireError::msg(
+            AegisError::msg(
                 ErrorCode::SEQ_EXHAUSTED,
                 "SEQ_EXHAUSTED: sequence counter exhausted",
             )
@@ -739,23 +733,23 @@ impl DirectionalSession {
         fin: bool,
         data: &[u8],
         mac: &[u8],
-    ) -> Result<(), WireError> {
+    ) -> Result<(), AegisError> {
         let (expected_seq, pos) = self.recv_table.precheck(stream_id)?;
         if seq != expected_seq {
-            return Err(WireError::msg(
+            return Err(AegisError::msg(
                 ErrorCode::BAD_SEQUENCE,
                 "SEQ_MISMATCH: unexpected or replayed sequence number",
             ));
         }
         let next_seq = seq.checked_add(1).ok_or_else(|| {
-            WireError::msg(
+            AegisError::msg(
                 ErrorCode::SEQ_EXHAUSTED,
                 "SEQ_EXHAUSTED: sequence counter exhausted",
             )
         })?;
         self.signer.verify(stream_id, seq, fin, data, mac)?;
         if black_box(seq) != black_box(expected_seq) {
-            return Err(WireError::msg(
+            return Err(AegisError::msg(
                 ErrorCode::BAD_SEQUENCE,
                 "SEQ_MISMATCH: sequence invariant check failed",
             ));
@@ -765,7 +759,7 @@ impl DirectionalSession {
 }
 
 /// Execute the RFC 5869 and Aegis v1 Known-Answer Self-Test (KAT) on the stack.
-pub fn selftest() -> Result<(), WireError> {
+pub fn selftest() -> Result<(), AegisError> {
     const IKM: [u8; 22] = [0x0b; 22];
     const SALT: [u8; 13] = [
         0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c,
@@ -785,7 +779,7 @@ pub fn selftest() -> Result<(), WireError> {
     let mut okm = Secret::new([0u8; 32]);
     hkdf_expand_into(prk.expose(), &INFO, &mut okm.0)?;
     if !ct_eq(prk.expose(), &EXPECTED_PRK) || !ct_eq(&okm.0, &EXPECTED_OKM_PREFIX) {
-        return Err(WireError::caller("HKDF-SHA256 KAT failed"));
+        return Err(AegisError::caller("HKDF-SHA256 KAT failed"));
     }
     Ok(())
 }

@@ -9,25 +9,22 @@ members = [
     "crates/aegis-e2e",
     "crates/aegis-channel",
     "crates/aegis-channel-authz",
-    "crates/aegis-capchain",
     "crates/aegis-rpc",
     "crates/aegis",
 ]
 
-
+default-members = ["crates/aegis"]
 [workspace.lints.rust]
-# unsafe_code  = "forbid"
-# missing_docs = "warn"
-
+unsafe_code  = "forbid"
 [workspace.lints.clippy]
-# unwrap_used              = "deny"
-# expect_used              = "deny"
-# panic                    = "deny"
-# indexing_slicing         = "deny"
-# arithmetic_side_effects  = "deny"
-# cast_possible_truncation = "deny"
-# cast_possible_wrap       = "deny"
-# cast_sign_loss           = "deny"
+unwrap_used              = "deny"
+expect_used              = "deny"
+panic                    = "deny"
+indexing_slicing         = "deny"
+arithmetic_side_effects  = "deny"
+cast_possible_truncation = "deny"
+cast_possible_wrap       = "deny"
+cast_sign_loss           = "deny"
 
 
 [workspace.package]
@@ -64,3 +61,11 @@ ed25519-dalek = "2"
 hex = "0.4"
 thiserror = "2"
 bytes = "1"                                 
+
+
+rcgen = "0.14.12"
+time = "0.3"
+
+
+
+

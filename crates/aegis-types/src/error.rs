@@ -411,13 +411,13 @@ pub fn decode_bounded<T: Decode>(bytes: &[u8], max: usize) -> std::result::Resul
 /// Max bytes in any error message string. Bounded because peers send them.
 pub const MAX_MESSAGE: usize = 128;
 
-/// Minimum canonical bytes of a `WireError`.
+/// Minimum canonical bytes of a `AegisError`.
 ///
 /// Domain prefix: `8 + 20` (`"aegis-wire-error/v1\0"`), `code` field: `1 + 4 + 8 + 4`,
 /// `detail` field header: `1 + 6 + 8` + minimal encoded `ErrorDetail`.
 pub const MIN_ERROR_FRAME: usize = 59;
 
-/// Maximum canonical bytes of a `WireError`. `MAX_MESSAGE` plus framing
+/// Maximum canonical bytes of a `AegisError`. `MAX_MESSAGE` plus framing
 /// overhead plus the largest detail variant.
 pub const MAX_ERROR_FRAME: usize = 512;
 
@@ -546,7 +546,7 @@ impl ErrorCode {
     pub const CA_EMPTY: Self = Self(0x0406);
     pub const CA_TRUST_FAILED: Self = Self(0x0407);
     pub const CERT_RELOAD_FAILED: Self = Self(0x0408);
-
+    pub const UNAUTHENTICATED: Self = Self(0x0409);
     // ── 0x05xx: Handshake ──
     pub const BAD_HELLO: Self = Self(0x0501);
     pub const VERSION_MISMATCH: Self = Self(0x0502);
@@ -1265,19 +1265,19 @@ impl Decode for ErrorDetail {
 }
 
 // ══════════════════════════════════════════════════════════════════════════
-// WireError
+// AegisError
 // ══════════════════════════════════════════════════════════════════════════
 
 /// The canonical error type. Every operation in AEGIS returns this.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WireError {
+pub struct AegisError {
     /// Frozen numeric error code.
     pub code: ErrorCode,
     /// Structured error detail.
     pub detail: ErrorDetail,
 }
 
-impl WireError {
+impl AegisError {
     /// Full constructor.
     pub fn new(code: ErrorCode, detail: ErrorDetail) -> Self {
         Self { code, detail }
@@ -1378,7 +1378,7 @@ impl WireError {
     }
 }
 
-impl fmt::Display for WireError {
+impl fmt::Display for AegisError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} ({:#06x})", self.code.name(), self.code.0)?;
         match &self.detail {
@@ -1399,9 +1399,9 @@ impl fmt::Display for WireError {
     }
 }
 
-impl std::error::Error for WireError {}
+impl std::error::Error for AegisError {}
 
-impl Canonical for WireError {
+impl Canonical for AegisError {
     const DOMAIN: &'static [u8] = b"aegis-wire-error/v1\0";
 
     fn encode(&self, w: &mut Writer) {
@@ -1410,7 +1410,7 @@ impl Canonical for WireError {
     }
 }
 
-impl Decode for WireError {
+impl Decode for AegisError {
     fn decode(r: &mut Reader<'_>) -> std::result::Result<Self, DecodeError> {
         let raw = r.u32("code")?;
         let code = ErrorCode::try_from_u32(raw).unwrap_or_else(|| ErrorCode::unknown(raw));
@@ -1433,7 +1433,7 @@ impl Decode for WireError {
     }
 }
 
-impl From<io::Error> for WireError {
+impl From<io::Error> for AegisError {
     fn from(e: io::Error) -> Self {
         use io::ErrorKind::*;
         let code = match e.kind() {
@@ -1448,7 +1448,7 @@ impl From<io::Error> for WireError {
     }
 }
 
-impl From<DecodeError> for WireError {
+impl From<DecodeError> for AegisError {
     fn from(e: DecodeError) -> Self {
         let code = match &e {
             DecodeError::Truncated { .. } => ErrorCode::TRUNCATED,
@@ -1464,10 +1464,10 @@ impl From<DecodeError> for WireError {
     }
 }
 
-/// Convenience constructor for a `WireError` with a message.
-pub fn error(code: ErrorCode, detail: impl Into<String>) -> WireError {
-    WireError::msg(code, detail)
+/// Convenience constructor for a `AegisError` with a message.
+pub fn error(code: ErrorCode, detail: impl Into<String>) -> AegisError {
+    AegisError::msg(code, detail)
 }
 
-/// Standard workspace result alias using `WireError`.
-pub type Result<T> = std::result::Result<T, WireError>;
+/// Standard workspace result alias using `AegisError`.
+pub type Result<T> = std::result::Result<T, AegisError>;

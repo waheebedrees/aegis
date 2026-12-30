@@ -12,3 +12,5 @@
 /// Error types for `aegis-types`.
 pub mod error;
 // pub mod canonical;
+
+pub use error::{AegisError, ErrorCode, ErrorDetail};

@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use aegis_types::error::{
-    Canonical, ErrorCode, MAX_ERROR_FRAME, MAX_MESSAGE, MIN_ERROR_FRAME, Result, WireError,
+    AegisError, Canonical, ErrorCode, MAX_ERROR_FRAME, MAX_MESSAGE, MIN_ERROR_FRAME, Result,
     decode_bounded, safe_text,
 };
 use bytes::{BufMut, Bytes, BytesMut};
@@ -94,7 +94,7 @@ pub enum FrameType {
     Pong = 0x07,
     /// Connection close.
     Close = 0x08,
-    /// Protocol error (`WireError::canonical_bytes()`).
+    /// Protocol error (`AegisError::canonical_bytes()`).
     Error = 0x09,
     /// Application side-channel (relay metadata).
     Data = 0x0A,
@@ -268,7 +268,7 @@ impl FrameRegistry {
     pub fn require(&self, ty: u8) -> Result<&FrameSpec> {
         self.specs
             .get(&ty)
-            .ok_or_else(|| WireError::code_raw(ErrorCode::UNKNOWN_FRAME_TYPE, u32::from(ty)))
+            .ok_or_else(|| AegisError::code_raw(ErrorCode::UNKNOWN_FRAME_TYPE, u32::from(ty)))
     }
 }
 
@@ -343,23 +343,23 @@ impl FrameSpec {
         payload_len: usize,
     ) -> Result<()> {
         if stream_id > MAX_STREAM_ID {
-            return Err(WireError::msg(ErrorCode::BAD_STREAM_ID, self.name));
+            return Err(AegisError::msg(ErrorCode::BAD_STREAM_ID, self.name));
         }
         match self.stream_id_rule {
             StreamIdRule::Zero if stream_id != 0 => {
-                return Err(WireError::msg(ErrorCode::BAD_STREAM_ID, self.name));
+                return Err(AegisError::msg(ErrorCode::BAD_STREAM_ID, self.name));
             }
             StreamIdRule::NonZero if stream_id == 0 => {
-                return Err(WireError::msg(ErrorCode::BAD_STREAM_ID, self.name));
+                return Err(AegisError::msg(ErrorCode::BAD_STREAM_ID, self.name));
             }
             _ => {}
         }
 
         if flags & !self.allowed_flags != 0 {
-            return Err(WireError::msg(ErrorCode::BAD_FLAGS, self.name));
+            return Err(AegisError::msg(ErrorCode::BAD_FLAGS, self.name));
         }
         if token_len < self.min_token || token_len > self.max_token {
-            return Err(WireError::msg(ErrorCode::BAD_TOKEN_LENGTH, self.name));
+            return Err(AegisError::msg(ErrorCode::BAD_TOKEN_LENGTH, self.name));
         }
 
         let base = FIXED_OVERHEAD.saturating_add(token_len);
@@ -370,7 +370,7 @@ impl FrameSpec {
             .saturating_add(self.max_pop)
             .saturating_add(self.max_body);
         if payload_len < min_p || payload_len > max_p {
-            return Err(WireError::msg(ErrorCode::BAD_PAYLOAD_LENGTH, self.name));
+            return Err(AegisError::msg(ErrorCode::BAD_PAYLOAD_LENGTH, self.name));
         }
         Ok(())
     }
@@ -378,17 +378,17 @@ impl FrameSpec {
     /// Validate a complete frame against this spec.
     pub fn validate(&self, f: &Frame) -> Result<()> {
         if f.ty != self.type_id {
-            return Err(WireError::code_raw(
+            return Err(AegisError::code_raw(
                 ErrorCode::UNKNOWN_FRAME_TYPE,
                 u32::from(f.ty),
             ));
         }
         self.validate_header(f.flags, f.stream_id, f.token.len(), f.payload_len())?;
         if f.pop.len() < self.min_pop || f.pop.len() > self.max_pop {
-            return Err(WireError::msg(ErrorCode::BAD_POP_LENGTH, self.name));
+            return Err(AegisError::msg(ErrorCode::BAD_POP_LENGTH, self.name));
         }
         if f.body.len() < self.min_body || f.body.len() > self.max_body {
-            return Err(WireError::msg(ErrorCode::BAD_BODY_LENGTH, self.name));
+            return Err(AegisError::msg(ErrorCode::BAD_BODY_LENGTH, self.name));
         }
         Ok(())
     }
@@ -399,7 +399,7 @@ pub fn encode_frame(frame: &Frame, registry: &FrameRegistry) -> Result<Bytes> {
     registry.require(frame.ty)?.validate(frame)?;
     let payload_len = frame.payload_len();
     if payload_len > MAX_FRAME_BYTES {
-        return Err(WireError::length(
+        return Err(AegisError::length(
             ErrorCode::BAD_FRAME_LENGTH,
             payload_len as u64,
             MAX_FRAME_BYTES as u64,
@@ -407,21 +407,21 @@ pub fn encode_frame(frame: &Frame, registry: &FrameRegistry) -> Result<Bytes> {
     }
 
     let payload_len_u32 = u32::try_from(payload_len).map_err(|_| {
-        WireError::length(
+        AegisError::length(
             ErrorCode::BAD_FRAME_LENGTH,
             payload_len as u64,
             u64::from(u32::MAX),
         )
     })?;
     let token_len_u32 = u32::try_from(frame.token.len()).map_err(|_| {
-        WireError::length(
+        AegisError::length(
             ErrorCode::BAD_TOKEN_LENGTH,
             frame.token.len() as u64,
             u64::from(u32::MAX),
         )
     })?;
     let pop_len_u32 = u32::try_from(frame.pop.len()).map_err(|_| {
-        WireError::length(
+        AegisError::length(
             ErrorCode::BAD_POP_LENGTH,
             frame.pop.len() as u64,
             u64::from(u32::MAX),
@@ -444,60 +444,60 @@ pub fn encode_frame(frame: &Frame, registry: &FrameRegistry) -> Result<Bytes> {
 /// Decode a complete frame from a byte slice.
 pub fn decode_frame(raw: &[u8], registry: &FrameRegistry) -> Result<Frame> {
     if raw.len() < HEADER_LEN.saturating_add(FIXED_OVERHEAD) {
-        return Err(WireError::bare(ErrorCode::TRUNCATED));
+        return Err(AegisError::bare(ErrorCode::TRUNCATED));
     }
     let len_arr: [u8; 4] = raw
         .get(0..4)
-        .ok_or_else(|| WireError::bare(ErrorCode::TRUNCATED))?
+        .ok_or_else(|| AegisError::bare(ErrorCode::TRUNCATED))?
         .try_into()
-        .map_err(|_| WireError::bare(ErrorCode::TRUNCATED))?;
+        .map_err(|_| AegisError::bare(ErrorCode::TRUNCATED))?;
     let payload_len = usize::try_from(u32::from_be_bytes(len_arr))
-        .map_err(|_| WireError::bare(ErrorCode::BAD_PAYLOAD_LENGTH))?;
+        .map_err(|_| AegisError::bare(ErrorCode::BAD_PAYLOAD_LENGTH))?;
 
     if !(FIXED_OVERHEAD..=MAX_FRAME_BYTES).contains(&payload_len) {
-        return Err(WireError::length(
+        return Err(AegisError::length(
             ErrorCode::BAD_PAYLOAD_LENGTH,
             payload_len as u64,
             MAX_FRAME_BYTES as u64,
         ));
     }
     if raw.len() != HEADER_LEN.saturating_add(payload_len) {
-        return Err(WireError::bare(ErrorCode::BAD_FRAME_LENGTH));
+        return Err(AegisError::bare(ErrorCode::BAD_FRAME_LENGTH));
     }
 
     let prologue = raw
         .get(HEADER_LEN..HEADER_LEN.saturating_add(PROLOGUE_LEN))
-        .ok_or_else(|| WireError::bare(ErrorCode::TRUNCATED))?;
+        .ok_or_else(|| AegisError::bare(ErrorCode::TRUNCATED))?;
     let ty = *prologue
         .first()
-        .ok_or_else(|| WireError::bare(ErrorCode::TRUNCATED))?;
+        .ok_or_else(|| AegisError::bare(ErrorCode::TRUNCATED))?;
     let flags_arr: [u8; 2] = prologue
         .get(1..3)
-        .ok_or_else(|| WireError::bare(ErrorCode::TRUNCATED))?
+        .ok_or_else(|| AegisError::bare(ErrorCode::TRUNCATED))?
         .try_into()
-        .map_err(|_| WireError::bare(ErrorCode::TRUNCATED))?;
+        .map_err(|_| AegisError::bare(ErrorCode::TRUNCATED))?;
     let sid_arr: [u8; 4] = prologue
         .get(3..7)
-        .ok_or_else(|| WireError::bare(ErrorCode::TRUNCATED))?
+        .ok_or_else(|| AegisError::bare(ErrorCode::TRUNCATED))?
         .try_into()
-        .map_err(|_| WireError::bare(ErrorCode::TRUNCATED))?;
+        .map_err(|_| AegisError::bare(ErrorCode::TRUNCATED))?;
     let tok_arr: [u8; 4] = prologue
         .get(7..11)
-        .ok_or_else(|| WireError::bare(ErrorCode::TRUNCATED))?
+        .ok_or_else(|| AegisError::bare(ErrorCode::TRUNCATED))?
         .try_into()
-        .map_err(|_| WireError::bare(ErrorCode::TRUNCATED))?;
+        .map_err(|_| AegisError::bare(ErrorCode::TRUNCATED))?;
 
     let flags = u16::from_be_bytes(flags_arr);
     let stream_id = u32::from_be_bytes(sid_arr);
     let token_len = usize::try_from(u32::from_be_bytes(tok_arr))
-        .map_err(|_| WireError::bare(ErrorCode::BAD_TOKEN_LENGTH))?;
+        .map_err(|_| AegisError::bare(ErrorCode::BAD_TOKEN_LENGTH))?;
 
     let spec = registry.require(ty)?;
     spec.validate_header(flags, stream_id, token_len, payload_len)?;
 
     let tail_slice = raw
         .get(HEADER_LEN.saturating_add(PROLOGUE_LEN)..)
-        .ok_or_else(|| WireError::bare(ErrorCode::TRUNCATED))?;
+        .ok_or_else(|| AegisError::bare(ErrorCode::TRUNCATED))?;
     decode_tail(
         ty,
         flags,
@@ -520,32 +520,32 @@ pub fn decode_tail(
     spec: &FrameSpec,
 ) -> Result<Frame> {
     if tail.len() != payload_len.saturating_sub(PROLOGUE_LEN) {
-        return Err(WireError::bare(ErrorCode::BAD_FRAME_LENGTH));
+        return Err(AegisError::bare(ErrorCode::BAD_FRAME_LENGTH));
     }
     let pop_start = token_len
         .checked_add(4)
-        .ok_or_else(|| WireError::msg(ErrorCode::TRUNCATED_TOKEN, spec.name))?;
+        .ok_or_else(|| AegisError::msg(ErrorCode::TRUNCATED_TOKEN, spec.name))?;
     if tail.len() < pop_start {
-        return Err(WireError::msg(ErrorCode::TRUNCATED_TOKEN, spec.name));
+        return Err(AegisError::msg(ErrorCode::TRUNCATED_TOKEN, spec.name));
     }
 
     let pop_arr: [u8; 4] = tail
         .get(token_len..pop_start)
-        .ok_or_else(|| WireError::msg(ErrorCode::TRUNCATED_TOKEN, spec.name))?
+        .ok_or_else(|| AegisError::msg(ErrorCode::TRUNCATED_TOKEN, spec.name))?
         .try_into()
-        .map_err(|_| WireError::msg(ErrorCode::TRUNCATED_TOKEN, spec.name))?;
+        .map_err(|_| AegisError::msg(ErrorCode::TRUNCATED_TOKEN, spec.name))?;
     let pop_len = usize::try_from(u32::from_be_bytes(pop_arr))
-        .map_err(|_| WireError::msg(ErrorCode::BAD_POP_LENGTH, spec.name))?;
+        .map_err(|_| AegisError::msg(ErrorCode::BAD_POP_LENGTH, spec.name))?;
 
     if pop_len < spec.min_pop || pop_len > spec.max_pop {
-        return Err(WireError::msg(ErrorCode::BAD_POP_LENGTH, spec.name));
+        return Err(AegisError::msg(ErrorCode::BAD_POP_LENGTH, spec.name));
     }
 
     let pop_end = pop_start
         .checked_add(pop_len)
-        .ok_or_else(|| WireError::msg(ErrorCode::TRUNCATED, spec.name))?;
+        .ok_or_else(|| AegisError::msg(ErrorCode::TRUNCATED, spec.name))?;
     if pop_end > tail.len() {
-        return Err(WireError::msg(ErrorCode::TRUNCATED, spec.name));
+        return Err(AegisError::msg(ErrorCode::TRUNCATED, spec.name));
     }
 
     Ok(Frame {
@@ -639,29 +639,29 @@ pub fn make_open_stream(
     pop: Bytes,
 ) -> Result<Frame> {
     if stream_id == 0 || stream_id > MAX_STREAM_ID {
-        return Err(WireError::stream(ErrorCode::BAD_STREAM_ID, stream_id));
+        return Err(AegisError::stream(ErrorCode::BAD_STREAM_ID, stream_id));
     }
     if kind.is_empty() || kind.len() > 64 || kind.bytes().any(|b| b <= 0x20 || b >= 0x7F) {
-        return Err(WireError::msg(ErrorCode::BAD_KIND, safe_text(kind, 64)));
+        return Err(AegisError::msg(ErrorCode::BAD_KIND, safe_text(kind, 64)));
     }
     let body_len = 2usize
         .saturating_add(kind.len())
         .saturating_add(payload.len());
     if body_len > OPEN_MAX_BODY {
-        return Err(WireError::length(
+        return Err(AegisError::length(
             ErrorCode::OPEN_TOO_LARGE,
             body_len as u64,
             OPEN_MAX_BODY as u64,
         ));
     }
     if token.len() > OPEN_MAX_TOKEN || pop.len() > OPEN_MAX_POP {
-        return Err(WireError::msg(
+        return Err(AegisError::msg(
             ErrorCode::OPEN_TOO_LARGE,
             "token or pop exceeds spec",
         ));
     }
     let kind_len_u16 = u16::try_from(kind.len())
-        .map_err(|_| WireError::msg(ErrorCode::BAD_KIND, "kind too long"))?;
+        .map_err(|_| AegisError::msg(ErrorCode::BAD_KIND, "kind too long"))?;
     let mut body = BytesMut::with_capacity(body_len);
     body.put_u16(kind_len_u16);
     body.extend_from_slice(kind.as_bytes());
@@ -679,28 +679,28 @@ pub fn make_open_stream(
 /// Parse an `OPEN_STREAM` body into `(kind, payload)`.
 pub fn parse_open_stream_body(body: &Bytes) -> Result<(String, Bytes)> {
     if body.len() < 3 || body.len() > OPEN_MAX_BODY {
-        return Err(WireError::bare(ErrorCode::TRUNCATED));
+        return Err(AegisError::bare(ErrorCode::TRUNCATED));
     }
     let kind_arr: [u8; 2] = body
         .get(0..2)
-        .ok_or_else(|| WireError::bare(ErrorCode::TRUNCATED))?
+        .ok_or_else(|| AegisError::bare(ErrorCode::TRUNCATED))?
         .try_into()
-        .map_err(|_| WireError::bare(ErrorCode::TRUNCATED))?;
+        .map_err(|_| AegisError::bare(ErrorCode::TRUNCATED))?;
     let kind_len = usize::from(u16::from_be_bytes(kind_arr));
     let kind_end = 2usize
         .checked_add(kind_len)
-        .ok_or_else(|| WireError::bare(ErrorCode::BAD_KIND))?;
+        .ok_or_else(|| AegisError::bare(ErrorCode::BAD_KIND))?;
     if !(1..=64).contains(&kind_len) || kind_end > body.len() {
-        return Err(WireError::bare(ErrorCode::BAD_KIND));
+        return Err(AegisError::bare(ErrorCode::BAD_KIND));
     }
     let raw_kind = body
         .get(2..kind_end)
-        .ok_or_else(|| WireError::bare(ErrorCode::BAD_KIND))?;
+        .ok_or_else(|| AegisError::bare(ErrorCode::BAD_KIND))?;
     if raw_kind.iter().any(|&b| b <= 0x20 || b >= 0x7F) {
-        return Err(WireError::bare(ErrorCode::BAD_KIND));
+        return Err(AegisError::bare(ErrorCode::BAD_KIND));
     }
     let kind = std::str::from_utf8(raw_kind)
-        .map_err(|_| WireError::bare(ErrorCode::BAD_KIND))?
+        .map_err(|_| AegisError::bare(ErrorCode::BAD_KIND))?
         .to_owned();
     Ok((kind, body.slice(kind_end..)))
 }
@@ -729,20 +729,20 @@ pub fn make_stream_data(
     fin: bool,
 ) -> Result<Frame> {
     if stream_id == 0 || stream_id > MAX_STREAM_ID {
-        return Err(WireError::stream(ErrorCode::BAD_STREAM_ID, stream_id));
+        return Err(AegisError::stream(ErrorCode::BAD_STREAM_ID, stream_id));
     }
     if seq > MAX_SEQ {
-        return Err(WireError::msg(ErrorCode::BAD_SEQUENCE, seq.to_string()));
+        return Err(AegisError::msg(ErrorCode::BAD_SEQUENCE, seq.to_string()));
     }
     if data.len() > MAX_CHUNK_BYTES {
-        return Err(WireError::length(
+        return Err(AegisError::length(
             ErrorCode::BAD_CHUNK,
             data.len() as u64,
             MAX_CHUNK_BYTES as u64,
         ));
     }
     if data.is_empty() && !fin {
-        return Err(WireError::msg(ErrorCode::BAD_CHUNK, "empty non-FIN chunk"));
+        return Err(AegisError::msg(ErrorCode::BAD_CHUNK, "empty non-FIN chunk"));
     }
     let mut body = BytesMut::with_capacity(8usize.saturating_add(data.len()));
     body.put_u64(seq);
@@ -760,22 +760,22 @@ pub fn make_stream_data(
 /// Parse a `STREAM_DATA` frame body.
 pub fn parse_stream_data(frame: &Frame) -> Result<StreamChunk> {
     if frame.ty != FrameType::StreamData as u8 || frame.body.len() < 8 {
-        return Err(WireError::bare(ErrorCode::BAD_CHUNK));
+        return Err(AegisError::bare(ErrorCode::BAD_CHUNK));
     }
     let seq_arr: [u8; 8] = frame
         .body
         .get(0..8)
-        .ok_or_else(|| WireError::bare(ErrorCode::BAD_CHUNK))?
+        .ok_or_else(|| AegisError::bare(ErrorCode::BAD_CHUNK))?
         .try_into()
-        .map_err(|_| WireError::bare(ErrorCode::BAD_CHUNK))?;
+        .map_err(|_| AegisError::bare(ErrorCode::BAD_CHUNK))?;
     let seq = u64::from_be_bytes(seq_arr);
     if seq > MAX_SEQ {
-        return Err(WireError::msg(ErrorCode::BAD_SEQUENCE, seq.to_string()));
+        return Err(AegisError::msg(ErrorCode::BAD_SEQUENCE, seq.to_string()));
     }
     let data = frame.body.slice(8..);
     let fin = (frame.flags & FLAG_FIN) != 0;
     if data.is_empty() && !fin {
-        return Err(WireError::msg(ErrorCode::BAD_CHUNK, "empty non-FIN chunk"));
+        return Err(AegisError::msg(ErrorCode::BAD_CHUNK, "empty non-FIN chunk"));
     }
     Ok(StreamChunk {
         stream_id: frame.stream_id,
@@ -789,10 +789,10 @@ pub fn parse_stream_data(frame: &Frame) -> Result<StreamChunk> {
 /// Build a `WINDOW_UPDATE` frame. `credits` must be in `1..=MAX_WINDOW_CREDIT`.
 pub fn make_window_update(stream_id: u32, credits: u32) -> Result<Frame> {
     if stream_id == 0 || stream_id > MAX_STREAM_ID {
-        return Err(WireError::stream(ErrorCode::BAD_STREAM_ID, stream_id));
+        return Err(AegisError::stream(ErrorCode::BAD_STREAM_ID, stream_id));
     }
     if credits == 0 || credits > MAX_WINDOW_CREDIT {
-        return Err(WireError::msg(ErrorCode::BAD_CREDIT, credits.to_string()));
+        return Err(AegisError::msg(ErrorCode::BAD_CREDIT, credits.to_string()));
     }
     Ok(Frame {
         ty: FrameType::WindowUpdate as u8,
@@ -807,23 +807,23 @@ pub fn make_window_update(stream_id: u32, credits: u32) -> Result<Frame> {
 /// Parse a `WINDOW_UPDATE` frame into `(stream_id, credits)`.
 pub fn parse_window_update(frame: &Frame) -> Result<(u32, u32)> {
     if frame.body.len() != 4 {
-        return Err(WireError::bare(ErrorCode::BAD_CREDIT));
+        return Err(AegisError::bare(ErrorCode::BAD_CREDIT));
     }
     let credits_arr: [u8; 4] = frame
         .body
         .get(0..4)
-        .ok_or_else(|| WireError::bare(ErrorCode::BAD_CREDIT))?
+        .ok_or_else(|| AegisError::bare(ErrorCode::BAD_CREDIT))?
         .try_into()
-        .map_err(|_| WireError::bare(ErrorCode::BAD_CREDIT))?;
+        .map_err(|_| AegisError::bare(ErrorCode::BAD_CREDIT))?;
     let credits = u32::from_be_bytes(credits_arr);
     if credits == 0 || credits > MAX_WINDOW_CREDIT {
-        return Err(WireError::msg(ErrorCode::BAD_CREDIT, credits.to_string()));
+        return Err(AegisError::msg(ErrorCode::BAD_CREDIT, credits.to_string()));
     }
     Ok((frame.stream_id, credits))
 }
 
-/// Build an `ERROR` frame from a canonical [`WireError`].
-pub fn make_error(err: &WireError) -> Frame {
+/// Build an `ERROR` frame from a canonical [`AegisError`].
+pub fn make_error(err: &AegisError) -> Frame {
     Frame {
         ty: FrameType::Error as u8,
         stream_id: 0,
@@ -834,17 +834,17 @@ pub fn make_error(err: &WireError) -> Frame {
     }
 }
 
-/// Parse an `ERROR` frame body into a [`WireError`].
-pub fn parse_error_body(body: &[u8]) -> Result<WireError> {
-    decode_bounded::<WireError>(body, MAX_ERROR_FRAME).map_err(WireError::from)
+/// Parse an `ERROR` frame body into a [`AegisError`].
+pub fn parse_error_body(body: &[u8]) -> Result<AegisError> {
+    decode_bounded::<AegisError>(body, MAX_ERROR_FRAME).map_err(AegisError::from)
 }
 
 /// Parse a `CANCEL` / `CLOSE` reason body.
 pub fn parse_reason(body: &[u8]) -> Result<String> {
     if body.len() > MAX_MESSAGE || !is_printable_ascii(body) {
-        return Err(WireError::bare(ErrorCode::BAD_REASON));
+        return Err(AegisError::bare(ErrorCode::BAD_REASON));
     }
     std::str::from_utf8(body)
         .map(ToOwned::to_owned)
-        .map_err(|_| WireError::bare(ErrorCode::BAD_REASON))
+        .map_err(|_| AegisError::bare(ErrorCode::BAD_REASON))
 }

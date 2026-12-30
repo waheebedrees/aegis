@@ -1,6 +1,6 @@
 use std::time::{Duration, Instant};
 
-use aegis_types::error::{ErrorCode, WireError};
+use aegis_types::error::{AegisError, ErrorCode};
 
 use crate::frame::{FIXED_OVERHEAD, HELLO_MAX_BODY, MAX_FRAME_BYTES};
 
@@ -45,9 +45,9 @@ pub struct RateLimiter {
 
 impl RateLimiter {
     /// Construct a limiter. `rate` and `burst` must be finite and positive.
-    pub fn new(rate: f64, burst: f64) -> Result<Self, WireError> {
+    pub fn new(rate: f64, burst: f64) -> Result<Self, AegisError> {
         if !rate.is_finite() || rate <= 0.0 || !burst.is_finite() || burst < 1.0 {
-            return Err(WireError::msg(ErrorCode::BAD_CONFIG, "BAD_RATE"));
+            return Err(AegisError::msg(ErrorCode::BAD_CONFIG, "BAD_RATE"));
         }
         Ok(Self {
             tokens: burst,
@@ -57,13 +57,13 @@ impl RateLimiter {
         })
     }
     /// Consume one token or fail with `RATE_LIMIT`.
-    pub fn charge(&mut self) -> Result<(), WireError> {
+    pub fn charge(&mut self) -> Result<(), AegisError> {
         let now = Instant::now();
         self.tokens =
             (self.tokens + now.duration_since(self.last).as_secs_f64() * self.rate).min(self.burst);
         self.last = now;
         if self.tokens < 1.0 {
-            return Err(WireError::bare(ErrorCode::RATE_LIMIT));
+            return Err(AegisError::bare(ErrorCode::RATE_LIMIT));
         }
         self.tokens -= 1.0;
         Ok(())
@@ -135,18 +135,18 @@ impl Default for TransportConfig {
 
 impl TransportConfig {
     /// Validate the configuration before use.
-    pub fn validate(&self) -> Result<(), WireError> {
+    pub fn validate(&self) -> Result<(), AegisError> {
         if !(MIN_MAX_FRAME..=MAX_FRAME_BYTES).contains(&self.max_frame) {
-            return Err(WireError::bare(ErrorCode::BAD_CONFIG));
+            return Err(AegisError::bare(ErrorCode::BAD_CONFIG));
         }
         if !(MIN_STREAM_WINDOW..=MAX_STREAM_WINDOW).contains(&self.stream_window) {
-            return Err(WireError::bare(ErrorCode::BAD_CONFIG));
+            return Err(AegisError::bare(ErrorCode::BAD_CONFIG));
         }
         if !(1..=MAX_STREAMS).contains(&self.max_streams) {
-            return Err(WireError::bare(ErrorCode::BAD_CONFIG));
+            return Err(AegisError::bare(ErrorCode::BAD_CONFIG));
         }
         if self.tunnel_write_queue == 0 || self.tunnel_write_queue > 1024 {
-            return Err(WireError::bare(ErrorCode::BAD_CONFIG));
+            return Err(AegisError::bare(ErrorCode::BAD_CONFIG));
         }
         for d in [
             self.handshake_timeout,
@@ -159,11 +159,11 @@ impl TransportConfig {
             self.stream_idle_timeout,
         ] {
             if d.is_zero() || d > Duration::from_secs(86_400) {
-                return Err(WireError::bare(ErrorCode::BAD_CONFIG));
+                return Err(AegisError::bare(ErrorCode::BAD_CONFIG));
             }
         }
         if self.idle_timeout < self.ping_interval * 2 || self.frame_timeout > self.idle_timeout {
-            return Err(WireError::bare(ErrorCode::BAD_CONFIG));
+            return Err(AegisError::bare(ErrorCode::BAD_CONFIG));
         }
         // Validate rate limiter params early.
         RateLimiter::new(self.frame_rate, self.frame_burst)?;
