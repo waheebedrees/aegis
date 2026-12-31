@@ -1,12 +1,13 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use aegis_crypto::Role;
 use aegis_tls::{
     Endpoint, KxPolicy, Materials, Mode, SpiffeAdapter, authorize_id, authorize_member_of,
 };
 
-use aegis_proto::config::TransportConfig;
-use aegis_proto::session::{Session, Stream, TlsContext};
+use aegis_proto::stream::{Session, Stream, TlsContext};
+use bytes::Bytes;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
@@ -22,7 +23,6 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // ---- 1. Load credentials (see Part 5 for where these come from) ----
     let pki = TestPki::new();
     let (client_der, client_key_der) = pki.issue(CLIENT_ID, Role::Client);
     let (server_der, server_key_der) = pki.issue(SERVER_ID, Role::Server);
@@ -78,6 +78,56 @@ async fn main() -> Result<()> {
             conn.alpn(),
             conn.negotiated_kx_group()
         );
+
+        let signer = conn.signer();
+        let role = conn.role();
+        let not_after = conn.not_after();
+        let peer_id = conn.peer_id().to_owned();
+        let binding = *conn.channel_binding(); // for higher-layer binding if needed
+        let stream = conn.stream; // move last
+
+        let tls_ctx = TlsContext {
+            not_after,
+            clock_skew: Duration::from_secs(60),
+            role,
+        };
+
+        let session = Session::establish(stream, tls_ctx, signer).await?;
+
+        println!("client role: {:?}", session.is_client());
+        // ---- 9. Open a stream and exchange data ----
+        let stream = session
+            .open_stream(
+                "echo",                       // kind
+                Bytes::from_static(b"hello"), // initial payload (POP body)
+                Bytes::new(),                 // token — depends on your auth scheme
+                Bytes::new(),                 // pop
+                Some(Duration::from_secs(10)),
+            )
+            .await?;
+        eprintln!("client :stream {peer_id}: {}", stream.stream_id());
+        eprintln!("client: sending");
+
+        stream
+            .send(
+                Bytes::from_static(b"request-body"),
+                true,
+                Some(Duration::from_secs(10)),
+            )
+            .await?;
+        eprintln!("client: sent, waiting for response");
+
+        let response = stream
+            .recv_all(1_048_576, Some(Duration::from_secs(30)))
+            .await?;
+
+        println!(
+            "peer={peer_id} binding={:02x}{:02x}.. response={:?}",
+            binding[0], binding[1], response
+        );
+
+        session.close("done").await;
+
         // Optional: keep alive briefly or drop cleanly
         Ok::<_, Box<dyn std::error::Error + Send + Sync>>(())
     });
@@ -107,5 +157,59 @@ async fn handle_connection(socket: TcpStream, endpoint: Arc<Endpoint>) -> Result
         conn.alpn(),
         conn.negotiated_kx_group()
     );
+
+    let signer = conn.signer();
+    let role = conn.role();
+    let not_after = conn.not_after();
+    let peer_id = conn.peer_id().to_owned();
+    let binding = *conn.channel_binding(); // for higher-layer binding if needed
+    let stream = conn.stream; // move last
+
+    let tls_ctx = TlsContext {
+        not_after,
+        clock_skew: Duration::from_secs(60),
+        role,
+    };
+
+    let session = Session::establish(stream, tls_ctx, signer).await?;
+
+    println!("server role: {:?}", session.is_client());
+
+    // Accept streams.
+    loop {
+        let stream = match session.accept(Some(Duration::from_secs(30))).await {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("accept closed: {e}");
+                break;
+            }
+        };
+        eprintln!("stream {peer_id}: {}", stream.stream_id());
+
+        let peer_id = peer_id.clone();
+        let _ = binding; // use if the app needs channel binding
+        tokio::spawn(async move {
+            if let Err(e) = handle_stream(stream, &peer_id).await {
+                eprintln!("stream {peer_id}: {e}");
+            }
+        });
+    }
+    Ok(())
+}
+
+async fn handle_stream(stream: Arc<Stream>, peer_id: &str) -> Result<()> {
+    while let Some(chunk) = stream.recv(Some(Duration::from_secs(30))).await? {
+        stream
+            .send(chunk, false, Some(Duration::from_secs(10)))
+            .await?;
+    }
+
+    // Signal EOF to the client so `recv_all` completes
+    stream
+        .send(Bytes::new(), true, Some(Duration::from_secs(10)))
+        .await?;
+
+    eprintln!("stream {peer_id}: {} done", stream.stream_id());
+    stream.aclose(Some(Duration::from_secs(5))).await?;
     Ok(())
 }

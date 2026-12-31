@@ -1,880 +1,47 @@
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#![cfg_attr(
+    test,
+    allow(
+        clippy::unwrap_used,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::arithmetic_side_effects,
+    )
+)]
+
+use std::collections::{HashMap, VecDeque};
+use std::future::Future;
+use std::io;
+use std::pin::Pin;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use aegis_crypto::{Role, StreamSigner};
-use aegis_types::error::{AegisError, ErrorCode, MAX_MESSAGE, Severity, safe_text};
+use aegis_types::error::{AegisError, ErrorCode, MAX_MESSAGE, safe_text};
 use bytes::{BufMut, Bytes, BytesMut};
-use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::codec::{DynFrameWriter, FrameReader, FrameWriter, RecvOutcome};
 use crate::config::{
-    HANDSHAKE_MAX_PAYLOAD, HELLO_LEN, MAX_OUTSTANDING_PINGS, MAX_STALE_BYTES, MAX_STREAM_WINDOW,
-    MIN_MAX_FRAME, MIN_STREAM_WINDOW, RETIRED_RING_FACTOR, RateLimiter,
+    FEATURE_BIDI, HANDSHAKE_MAX_PAYLOAD, HELLO_LEN, MAX_OUTSTANDING_PINGS, MAX_STALE_BYTES,
+    MAX_STREAM_WINDOW, MAX_STREAMS, MIN_MAX_FRAME, MIN_STREAM_WINDOW, RETIRED_RING_FACTOR,
+    RateLimiter, TransportConfig,
 };
-use crate::config::{MAX_STREAMS, TransportConfig};
 use crate::frame::{
-    FIXED_OVERHEAD, Frame, FrameRegistry, FrameType, HEADER_LEN, MAX_CHUNK_BYTES, MAX_FRAME_BYTES,
-    MAX_SEQ, MAX_STREAM_ID, MAX_WINDOW_CREDIT, PING_NONCE_BYTES, STREAM_MAC_BYTES, StreamChunk,
+    FIXED_OVERHEAD, Frame, FrameRegistry, FrameType, MAX_CHUNK_BYTES, MAX_FRAME_BYTES, MAX_SEQ,
+    MAX_STREAM_ID, MAX_WINDOW_CREDIT, PING_NONCE_BYTES, STREAM_MAC_BYTES, StreamChunk,
     WIRE_VERSION, make_cancel, make_close, make_open_stream, make_ping, make_pong,
     make_session_init, make_stream_data, make_window_update, parse_error_body,
     parse_open_stream_body, parse_reason, parse_stream_data, parse_window_update,
 };
-
-pub(crate) fn random_nonce() -> Result<[u8; PING_NONCE_BYTES], AegisError> {
-    let mut nonce = [0u8; PING_NONCE_BYTES];
-    getrandom::getrandom(&mut nonce).map_err(|e| AegisError::bare(ErrorCode::INTERNAL))?;
-    Ok(nonce)
-}
-
-pub struct Hello {
-    pub(crate) peer_max_streams: u32,
-    pub(crate) peer_max_frame: usize,
-    pub(crate) negotiated_features: u32,
-    pub(crate) peer_window: u32,
-}
-
-pub(crate) struct ControlState {
-    pub(crate) pong: Option<[u8; PING_NONCE_BYTES]>,
-    pub(crate) cancels: HashMap<u32, String>,
-    pub(crate) credits: HashMap<u32, u32>,
-    pub(crate) outstanding_pings: VecDeque<[u8; PING_NONCE_BYTES]>,
-}
-
-pub struct TlsContext {
-    pub(crate) not_after: i64,
-    pub(crate) clock_skew: std::time::Duration,
-    pub(crate) role: Role,
-}
-
-#[allow(unused)]
-pub struct POPContext {
-    open_body: Bytes,
-    open_payload: Bytes,
-    open_token: Bytes,
-    open_pop: Bytes,
-}
-impl TlsContext {
-    fn is_client(&self) -> bool {
-        self.role == Role::Client
-    }
-}
-
-pub struct StreamInner {
-    send_seq: u64,
-    send_sent: u64,
-    send_granted: u64,
-    recv_seq: u64,
-    recv_buffered: usize,
-    send_fin: bool,
-    remote_fin: bool,
-    reset: Option<String>,
-    touched: Instant,
-    buf: VecDeque<(Bytes, bool)>,
-}
-pub struct Stream {
-    host: Arc<SessionCore>,
-    stream_id: u32,
-    kind: String,
-    peer_window: u32,
-    window: usize,
-    pop_context: POPContext,
-    signer: Arc<dyn StreamSigner>,
-
-    send_lock: AsyncMutex<()>,
-    recv_lock: AsyncMutex<()>,
-    send_notify: Notify,
-    recv_notify: Notify,
-    consumed: AtomicUsize,
-
-    inner: Mutex<StreamInner>,
-}
-
-/// Public stream state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StreamState {
-    /// Both directions open.
-    Open,
-    /// Local FIN sent, remote side still open.
-    HalfClosedLocal,
-    /// Remote FIN received, local side still open.
-    HalfClosedRemote,
-    /// Both directions closed.
-    Closed,
-    /// Stream reset by either side.
-    Reset,
-}
-
-/// Guards the post-commit write window. If the caller drops the `send` future
-/// after the commit has happened (seq/sent/FIN mutated), the guard fires
-/// `request_stop`: the session is in an unknown state (frame possibly on the
-/// wire, reply never received), so aborting is the only safe choice.
-pub struct PostCommitGuard<'a> {
-    core: &'a Arc<SessionCore>,
-    completed: bool,
-}
-
-impl<'a> PostCommitGuard<'a> {
-    /// Construct a guard for `core`.
-    pub fn new(core: &'a Arc<SessionCore>) -> Self {
-        Self {
-            core,
-            completed: false,
-        }
-    }
-
-    /// Disarm the guard (the write completed or the caller handled the error).
-    pub fn disarm(&mut self) {
-        self.completed = true;
-    }
-}
-
-impl Drop for PostCommitGuard<'_> {
-    fn drop(&mut self) {
-        if !self.completed {
-            self.core.request_stop(AegisError::msg(
-                ErrorCode::BUSY,
-                "committed frame write was cancelled",
-            ));
-        }
-    }
-}
-
-impl Stream {
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
-        host: Arc<SessionCore>,
-        stream_id: u32,
-        kind: String,
-        peer_window: u32,
-        window: usize,
-        pop_context: POPContext,
-        signer: Arc<dyn StreamSigner>,
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            host,
-            stream_id,
-            kind,
-            peer_window,
-            window,
-            pop_context: pop_context,
-            signer,
-            send_lock: AsyncMutex::new(()),
-            recv_lock: AsyncMutex::new(()),
-            send_notify: Notify::new(),
-            recv_notify: Notify::new(),
-            inner: Mutex::new(StreamInner {
-                send_seq: 0,
-                send_sent: 0,
-                send_granted: 0,
-                recv_seq: 0,
-                recv_buffered: 0,
-                send_fin: false,
-                remote_fin: false,
-                reset: None,
-                touched: Instant::now(),
-                buf: VecDeque::new(),
-            }),
-            consumed: AtomicUsize::new(0),
-        })
-    }
-
-    fn inner_locked(&self) -> std::sync::MutexGuard<'_, StreamInner> {
-        self.inner.lock().unwrap()
-    }
-    pub fn stream_id(&self) -> u32 {
-        self.stream_id
-    }
-    pub fn kind(&self) -> &str {
-        &self.kind
-    }
-
-    /// True if the stream has been reset.
-    pub fn is_reset(&self) -> bool {
-        self.inner_locked().reset.is_some()
-    }
-    pub fn is_idle(&self, now: Instant, limit: Duration) -> bool {
-        now.saturating_duration_since(self.inner_locked().touched) > limit
-    }
-    /// True if the local side has sent FIN or been reset.
-    pub fn send_closed(&self) -> bool {
-        let g = self.inner_locked();
-        g.send_fin || g.reset.is_some()
-    }
-    /// True once the stream is closed or reset.
-    pub fn is_done(&self) -> bool {
-        matches!(self.state(), StreamState::Closed | StreamState::Reset)
-    }
-
-    fn check_sendable_locked(&self, g: &StreamInner) -> Result<(), AegisError> {
-        if let Some(ref reason) = g.reset {
-            return Err(AegisError::msg(ErrorCode::RESET, reason.clone()));
-        };
-
-        if g.send_fin {
-            return Err(AegisError::msg(ErrorCode::RESET, "SEND_CLOSED"));
-        }
-        if self.host.has_stopped() {
-            return Err(self.host.conn_closed_error());
-        }
-        Ok(())
-    }
-
-    pub fn state(&self) -> StreamState {
-        let g = self.inner_locked();
-        if g.reset.is_some() {
-            return StreamState::Reset;
-        }
-        let lc = g.send_fin;
-        let rc = g.remote_fin && g.buf.is_empty();
-        match (lc, rc) {
-            (true, true) => StreamState::Closed,
-            (true, false) => StreamState::HalfClosedLocal,
-            (false, true) => StreamState::HalfClosedRemote,
-            (false, false) => StreamState::Open,
-        }
-    }
-
-    pub fn max_chunck(&self) -> usize {
-        let peer_max_frame = self.host.peer_max_frame();
-        let overhead = FIXED_OVERHEAD + STREAM_MAC_BYTES + 8;
-        let room = peer_max_frame.saturating_sub(overhead);
-        MAX_CHUNK_BYTES.min(self.peer_window as usize).min(room)
-    }
-
-    pub(crate) fn wake(&self) {
-        self.send_notify.notify_waiters();
-        self.recv_notify.notify_waiters();
-    }
-
-    pub(crate) fn apply_credit(&self, credits: u32) -> Result<(), AegisError> {
-        {
-            let mut g = self.inner.lock().unwrap();
-            if g.reset.is_some() {
-                return Ok(());
-            }
-            if g.send_granted.saturating_add(credits as u64) > g.send_sent {
-                return Err(AegisError::msg(
-                    ErrorCode::CREDIT_OVERRUN,
-                    self.stream_id().to_string(),
-                ));
-            }
-            g.send_granted += credits as u64;
-            g.touched = Instant::now();
-        }
-
-        self.send_notify.notify_waiters();
-        Ok(())
-    }
-    pub(crate) fn mark_reset(&self, reason: &str) -> Option<String> {
-        let safe: String = safe_text(reason, MAX_MESSAGE);
-        {
-            let mut g = self.inner.lock().unwrap();
-            if g.reset.is_some() {
-                return None;
-            }
-            g.reset = Some(safe.clone());
-            g.buf.clear();
-            g.recv_buffered = 0;
-        }
-        self.wake();
-        Some(safe)
-    }
-
-    /// Send one authenticated chunk.
-    ///
-    /// `timeout` bounds only the pre-commit phase (acquiring `send_lock` +
-    /// waiting for flow-control credit). The post-commit write is bounded by
-    /// the session's `write_timeout`; dropping this future after commit
-    /// aborts the session (via `PostCommitGuard`).
-    pub async fn send(
-        self: &Arc<Self>,
-        data: Bytes,
-        fin: bool,
-        timeout: Option<Duration>,
-    ) -> Result<(), AegisError> {
-        let n = data.len();
-        if n > MAX_CHUNK_BYTES {
-            return Err(AegisError::msg(ErrorCode::BAD_CHUNK, "CHUNK_TOO_LARGE"));
-        }
-        if n == 0 && !fin {
-            return Err(AegisError::msg(ErrorCode::BAD_CHUNK, "EMPTY_CHUNK"));
-        }
-        if n > self.peer_window as usize {
-            return Err(AegisError::msg(ErrorCode::COUNTER_EXHAUSTED, ""));
-        }
-        if FIXED_OVERHEAD + STREAM_MAC_BYTES + 8 + n > self.host.peer_max_frame() {
-            return Err(AegisError::msg(
-                ErrorCode::BAD_FRAME_LENGTH,
-                "FRAME_TOO_LARGE_FOR_PEER",
-            ));
-        }
-        let pre_commit = async {
-            let guard = self.send_lock.lock().await;
-            loop {
-                let notified = self.send_notify.notified();
-                tokio::pin!(notified);
-                {
-                    let g = self.inner_locked();
-                    self.check_sendable_locked(&g)?;
-                    let in_flight = g.send_sent.saturating_sub(g.send_granted);
-                    if in_flight + (n as u64) <= self.peer_window as u64 {
-                        break;
-                    }
-                    notified.as_mut().enable();
-                }
-                notified.await
-            }
-            Ok::<_, AegisError>(guard)
-        };
-
-        let _send_guard = match timeout {
-            None => pre_commit.await?,
-            Some(d) => tokio::time::timeout(d, pre_commit)
-                .await
-                .map_err(|_| AegisError::bare(ErrorCode::CREDIT_TIMEOUT))??,
-        };
-        // Sign + commit under a single lock hold. This closes the
-        // check-then-act race with `mark_reset` (peer CANCEL): if a reset
-        // lands between sign and commit, the commit block sees it and
-        // refuses.
-        let frame = {
-            let mut g = self.inner.lock().unwrap();
-            self.check_sendable_locked(&g)?;
-            if g.send_seq > MAX_SEQ {
-                return Err(AegisError::msg(
-                    ErrorCode::SEQ_EXHAUSTED,
-                    self.stream_id.to_string(),
-                ));
-            }
-            let seq = g.send_seq;
-            let mac = self.signer.sign(self.stream_id, seq, fin, &data)?;
-            let frame = make_stream_data(self.stream_id, seq, &data, mac, fin)?;
-            g.send_seq = seq + 1;
-            g.send_sent += n as u64;
-            if fin {
-                g.send_fin = true;
-            }
-            g.touched = Instant::now();
-            frame
-        };
-        // Post-commit write. On cancellation, `guard` fires request_stop.
-        let mut guard = PostCommitGuard::new(&self.host);
-        if let Err(err) = self.host.write_frame(&frame).await {
-            guard.disarm();
-            self.host.request_stop(err);
-            return Err(self.host.conn_closed_error());
-        }
-        guard.disarm();
-
-        self.host.on_stream_progress(self);
-
-        Ok(())
-    }
-
-    pub async fn recv(
-        self: &Arc<Self>,
-        timeout: Option<Duration>,
-    ) -> Result<Option<Bytes>, AegisError> {
-        let wait_chunk = async {
-            let _gurade = self.recv_lock.lock().await;
-            loop {
-                let notified = self.recv_notify.notified();
-                tokio::pin!(notified);
-                {
-                    let mut g = self.inner_locked();
-                    if let Some(ref reason) = g.reset {
-                        return Err(AegisError::msg(ErrorCode::RESET, reason.clone()));
-                    }
-
-                    if let Some((data, fin)) = g.buf.pop_front() {
-                        let len = data.len();
-                        g.recv_buffered = g.recv_buffered.saturating_sub(len);
-                        g.touched = Instant::now();
-
-                        if len > 0 {
-                            self.host.grant_window(self.stream_id, len as u32);
-                        }
-                        self.consumed.fetch_add(len, Ordering::AcqRel);
-                        self.host.on_stream_progress(self);
-
-                        if fin && len == 0 {
-                            return Ok(None);
-                        }
-                        return Ok(Some(data));
-                    }
-                    if g.remote_fin {
-                        return Ok(None);
-                    }
-
-                    if self.host.has_stopped() {
-                        return Err(self.host.conn_closed_error());
-                    }
-                    notified.as_mut().enable();
-                }
-                notified.await;
-            }
-        };
-
-        match timeout {
-            None => wait_chunk.await,
-            Some(d) => tokio::time::timeout(d, wait_chunk).await.map_err(|_| {
-                AegisError::msg(ErrorCode::READ_TIMEOUT, self.stream_id.to_string())
-            })?,
-        }
-    }
-
-    /// Convenience: send with FIN.
-    pub async fn send_final(
-        self: &Arc<Self>,
-        data: Bytes,
-        timeout: Option<Duration>,
-    ) -> Result<(), AegisError> {
-        self.send(data, true, timeout).await
-    }
-
-    /// Bounded read-to-EOF helper.
-    pub async fn recv_all(
-        self: &Arc<Self>,
-        max_bytes: usize,
-        chunk_timeout: Option<Duration>,
-    ) -> Result<Bytes, AegisError> {
-        let mut out = bytes::BytesMut::new();
-        while let Some(chunk) = self.recv(chunk_timeout).await? {
-            if out.len().saturating_add(chunk.len()) > max_bytes {
-                self.cancel("recv_all_limit");
-                return Err(AegisError::msg(ErrorCode::RATE_LIMIT, "RECV_LIMIT"));
-            }
-            out.extend_from_slice(&chunk);
-        }
-        Ok(out.freeze())
-    }
-    /// Called by the session reader task.
-    ///
-    /// Verifies the HMAC **before** mutating seq/buffer/FIN.
-    pub(crate) fn deliver(self: &Arc<Self>, chunk: StreamChunk) -> Result<(), AegisError> {
-        {
-            let g = self.inner_locked();
-            if g.reset.is_some() {
-                return Ok(());
-            }
-
-            if g.remote_fin {
-                return Err(AegisError::msg(ErrorCode::STREAM_CLOSED, "DATA_AFTER_FIN"));
-            }
-
-            if chunk.seq != g.recv_seq {
-                return Err(AegisError::msg(
-                    ErrorCode::BAD_SEQUENCE,
-                    format!("{} != {}", chunk.seq, g.recv_seq),
-                ));
-            }
-
-            if g.recv_buffered.saturating_add(chunk.data.len()) > self.window {
-                return Err(AegisError::msg(
-                    ErrorCode::FLOW_CONTROL,
-                    self.stream_id.to_string(),
-                ));
-            }
-        }
-
-        if let Err(err) = self.signer.verify(
-            self.stream_id,
-            chunk.seq,
-            chunk.fin,
-            &chunk.data,
-            &chunk.mac,
-        ) {
-            self.host.reset_stream(self, "verify_failed", true);
-            return Err(AegisError::msg(
-                ErrorCode::VERIFY_FAILED,
-                err.code.0.to_string(),
-            ));
-        }
-        {
-            let mut g = self.inner_locked();
-            if g.reset.is_some() {
-                return Ok(());
-            }
-            g.recv_seq += 1;
-            g.recv_buffered += chunk.data.len();
-            g.remote_fin = chunk.fin;
-            g.buf.push_back((chunk.data, chunk.fin));
-            g.touched = Instant::now();
-        }
-        self.recv_notify.notify_waiters();
-        self.host.on_stream_progress(self);
-        Ok(())
-    }
-
-    pub async fn aclose(self: &Arc<Self>, timeout: Option<Duration>) -> Result<(), AegisError> {
-        if self.is_reset() || self.host.has_stopped() {
-            return Ok(());
-        }
-        if self.inner_locked().send_fin {
-            return Ok(());
-        }
-        if self.send(Bytes::new(), true, timeout).await.is_err() && !self.is_reset() {
-            self.cancel("closed");
-        }
-        Ok(())
-    }
-    /// Reset the stream locally and notify the peer.
-    pub fn cancel(self: &Arc<Self>, reason: &str) {
-        self.host
-            .reset_stream(self, &format!("local:{}", safe_text(reason, 64)), true);
-    }
-}
-pub struct MuxState {
-    pub(crate) bidi: bool,
-    pub(crate) next_sid: u32,
-    pub(crate) last_peer_sid: u32,
-    pub(crate) retired_set: HashSet<u32>,
-    pub(crate) retired_order: VecDeque<u32>,
-    pub(crate) pending_accept: VecDeque<u32>,
-    pub(crate) streams: HashMap<u32, Arc<Stream>>,
-    pub(crate) stale_bytes: usize,
-}
-pub struct SessionCore {
-    pub(crate) registry: FrameRegistry,
-    pub(crate) hello: Hello,
-    pub(crate) tls_context: TlsContext,
-    pub(crate) rate: Mutex<RateLimiter>,
-    pub(crate) config: TransportConfig,
-    pub(crate) signer: Arc<dyn StreamSigner>,
-
-    pub(crate) writer: Arc<dyn DynFrameWriter>,
-    pub(crate) ctl: Mutex<ControlState>,
-    pub(crate) mux: Mutex<MuxState>,
-
-    pub(crate) ctl_notify: Notify,
-    pub(crate) accept_notify: Notify,
-
-    pub(crate) stopping: AtomicBool,
-    pub(crate) close_error: Mutex<Option<AegisError>>,
-    pub(crate) stop_tx: watch::Sender<Option<AegisError>>,
-    pub(crate) stop_rx: watch::Receiver<Option<AegisError>>,
-    pub(crate) closed_tx: watch::Sender<bool>,
-    pub(crate) closed_rx: watch::Receiver<bool>,
-
-    pub(crate) open_lock: AsyncMutex<()>,
-}
-
-impl SessionCore {
-    fn mark_retired_locked(&self, m: &mut MuxState, sid: u32) {
-        if m.retired_set.insert(sid) {
-            m.retired_order.push_back(sid);
-            let cap = RETIRED_RING_FACTOR * self.config.max_streams as usize;
-            while m.retired_order.len() > cap {
-                if let Some(old) = m.retired_order.pop_front() {
-                    m.retired_set.remove(&old);
-                }
-            }
-        }
-    }
-
-    /// Whether the session is closed.
-    pub fn is_closed(&self) -> bool {
-        self.closed_tx.borrow().to_owned()
-    }
-
-    pub fn has_stopped(&self) -> bool {
-        self.stopping.load(Ordering::Acquire)
-    }
-    /// Number of live streams.
-    pub fn active_streams(&self) -> usize {
-        self.mux.lock().unwrap().streams.len()
-    }
-    /// Negotiated feature bits.
-    pub fn features(&self) -> u32 {
-        self.hello.negotiated_features
-    }
-    pub(crate) fn peer_max_frame(&self) -> usize {
-        self.hello.peer_max_frame
-    }
-
-    pub(crate) fn conn_closed_error(&self) -> AegisError {
-        if let Some(ref e) = *self.close_error.lock().unwrap() {
-            return AegisError::msg(ErrorCode::CONNECTION_CLOSED, e.to_string());
-        }
-        AegisError::bare(ErrorCode::CONNECTION_CLOSED)
-    }
-
-    pub(crate) fn forget_stream(&self, stream: &Arc<Stream>) -> bool {
-        let stream_id = stream.stream_id();
-
-        let mut mux = self.mux.lock().unwrap();
-        let was_live = match mux.streams.get(&stream_id) {
-            Some(cur) if Arc::ptr_eq(cur, stream) => {
-                mux.streams.remove(&stream_id);
-                true
-            }
-            _ => false,
-        };
-
-        self.mark_retired_locked(&mut mux, stream_id);
-        drop(mux);
-        self.accept_notify.notify_waiters();
-        was_live
-    }
-    pub(crate) fn grant_window(&self, stream_id: u32, amount: u32) {
-        if amount == 0 || self.has_stopped() {
-            return;
-        }
-
-        let mut ctl = self.ctl.lock().unwrap();
-
-        if ctl.cancels.contains_key(&stream_id) {
-            return;
-        }
-        let entry = ctl.credits.entry(stream_id).or_insert(0);
-        *entry = entry.saturating_add(amount).min(MAX_WINDOW_CREDIT);
-        drop(ctl);
-        self.ctl_notify.notify_waiters();
-    }
-
-    pub(crate) fn on_stream_progress(&self, stream: &Arc<Stream>) {
-        if stream.is_done() {
-            self.forget_stream(stream);
-            self.ctl.lock().unwrap().credits.remove(&stream.stream_id());
-        }
-    }
-
-    pub(crate) fn enqueue_cancel_bounded(
-        &self,
-        stream_id: u32,
-        reason: String,
-    ) -> Result<(), AegisError> {
-        let cap = (RETIRED_RING_FACTOR * self.config.max_streams as usize).max(64);
-
-        let mut ctl = self.ctl.lock().unwrap();
-        ctl.credits.remove(&stream_id);
-        if !ctl.cancels.contains_key(&stream_id) && ctl.cancels.len() > cap {
-            return Err(AegisError::msg(ErrorCode::RATE_LIMIT, "OPEN_FLOOD"));
-        }
-        ctl.cancels.insert(stream_id, reason);
-        drop(ctl);
-        self.ctl_notify.notify_waiters();
-        Ok(())
-    }
-    pub(crate) fn reset_stream(&self, stream: &Arc<Stream>, reason: &str, notify: bool) {
-        let Some(safe) = stream.mark_reset(reason) else {
-            return;
-        };
-
-        let was_live = self.forget_stream(stream);
-
-        {
-            let mut ctl = self.ctl.lock().unwrap();
-            ctl.cancels.remove(&stream.stream_id());
-            ctl.credits.remove(&stream.stream_id());
-        }
-        if notify && was_live && !self.has_stopped() {
-            if let Err(flood_err) = self.enqueue_cancel_bounded(stream.stream_id(), safe) {
-                self.request_stop(flood_err);
-            }
-        }
-    }
-    pub(crate) fn request_stop(&self, err: AegisError) {
-        let _ = self.stop_tx.send_if_modified(|v| {
-            if v.is_none() {
-                *v = Some(err.clone());
-                true
-            } else {
-                false
-            }
-        });
-        {
-            let mut g = self.close_error.lock().unwrap();
-            if g.is_none() {
-                *g = Some(err)
-            }
-        }
-        self.stopping.store(true, Ordering::Release);
-        let streams: Vec<Arc<Stream>> =
-            self.mux.lock().unwrap().streams.values().cloned().collect();
-        for st in streams {
-            st.wake();
-        }
-        self.ctl_notify.notify_waiters();
-        self.accept_notify.notify_waiters();
-    }
-
-    fn lookup_stream(&self, frame: &Frame, what: &str) -> Result<Option<Arc<Stream>>, AegisError> {
-        let mut m = self.mux.lock().unwrap();
-        if let Some(st) = m.streams.get(&frame.stream_id) {
-            return Ok(Some(st.clone()));
-        }
-        if m.retired_set.contains(&frame.stream_id) {
-            m.stale_bytes = m.stale_bytes.saturating_add(frame.payload_len());
-            if m.stale_bytes > MAX_STALE_BYTES {
-                return Err(AegisError::msg(
-                    ErrorCode::EPOCH_STALE,
-                    format!("{what} sid={}", frame.stream_id),
-                ));
-            }
-            return Ok(None);
-        }
-
-        Err(AegisError::msg(
-            ErrorCode::UNKNOWN_STREAM,
-            format!("{what} sid={}", frame.stream_id),
-        ))
-    }
-
-    pub(crate) fn sweep_idle(&self) {
-        if self.has_stopped() {
-            return;
-        }
-
-        let now = Instant::now();
-        let idle: Vec<Arc<Stream>> = self
-            .mux
-            .lock()
-            .unwrap()
-            .streams
-            .values()
-            .filter(|st| st.is_idle(now, self.config.stream_idle_timeout))
-            .cloned()
-            .collect();
-        for st in idle {
-            self.reset_stream(&st, "idle_timeout", true);
-        }
-    }
-    pub(crate) fn dispatch(self: &Arc<Self>, frame: Frame) -> Result<(), AegisError> {
-        self.rate.lock().unwrap().charge()?;
-
-        match frame.ty {
-            x if x == FrameType::StreamData as u8 => {
-                if let Some(st) = self.lookup_stream(&frame, "STREAM_DATA")? {
-                    let chunk = parse_stream_data(&frame)?;
-                    st.deliver(chunk)?;
-                }
-            }
-
-            x if x == FrameType::Data as u8 => {}
-            x if x == FrameType::SessionInit as u8 => {
-                return Err(AegisError::bare(ErrorCode::DUPLICATE_HELLO));
-            }
-            x if x == FrameType::WindowUpdate as u8 => {
-                let (_, credits) = parse_window_update(&frame)?;
-                if let Some(st) = self.lookup_stream(&frame, "WINDOW_UPDATE")? {
-                    st.apply_credit(credits)?;
-                }
-            }
-            x if x == FrameType::OpenStream as u8 => self.open_stream(frame)?,
-
-            x if x == FrameType::Ping as u8 => {
-                let nonce: [u8; PING_NONCE_BYTES] =
-                    frame.body[..PING_NONCE_BYTES].try_into().unwrap();
-                self.ctl.lock().unwrap().pong = Some(nonce);
-                self.ctl_notify.notify_waiters();
-            }
-            x if x == FrameType::Pong as u8 => {
-                let nonce: [u8; PING_NONCE_BYTES] =
-                    frame.body[..PING_NONCE_BYTES].try_into().unwrap();
-                let mut ctl = self.ctl.lock().unwrap();
-                if !ctl.outstanding_pings.contains(&nonce) {
-                    return Err(AegisError::bare(ErrorCode::UNSOLICITED_PONG));
-                }
-                while let Some(front) = ctl.outstanding_pings.pop_front() {
-                    if front == nonce {
-                        break;
-                    }
-                }
-            }
-            x if x == FrameType::Cancel as u8 => {
-                let reason = parse_reason(&frame.body)?;
-                if let Some(st) = self.lookup_stream(&frame, "CANCEL")? {
-                    self.reset_stream(&st, &format!("peer:{reason}"), false);
-                }
-            }
-            x if x == FrameType::Close as u8 => {
-                let reason = parse_reason(&frame.body)?;
-                return Err(AegisError::bare(ErrorCode::PEER_CLOSE));
-            }
-            x if x == FrameType::Error as u8 => {
-                let err = parse_error_body(&frame.body)
-                    .unwrap_or(AegisError::msg(ErrorCode::PEER_ERROR, "PEER_ERROR"));
-                return Err(err);
-            }
-
-            _ => unreachable!(),
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn write_frame(&self, frame: &Frame) -> Result<(), AegisError> {
-        self.writer.write_boxed(frame, None).await
-    }
-
-    fn open_stream(self: &Arc<Self>, f: Frame) -> Result<(), AegisError> {
-        let is_client = self.tls_context.is_client();
-        let stream_id = f.stream_id;
-
-        let (kind, payload) = parse_open_stream_body(&f.body)?;
-        let peer_window = self.hello.peer_window;
-        let expected_parity = if is_client { 0 } else { 1 };
-
-        let mut m = self.mux.lock().unwrap();
-
-        if !(!is_client || m.bidi) {
-            return Err(AegisError::bare(ErrorCode::UNEXPECTED_OPEN));
-        }
-
-        if stream_id % 2 != expected_parity || stream_id <= m.last_peer_sid {
-            return Err(AegisError::bare(ErrorCode::BAD_STREAM_ID));
-        }
-        m.last_peer_sid = stream_id;
-        // Live-stream cap.
-        if m.streams.len() >= self.config.max_streams as usize {
-            self.mark_retired_locked(&mut m, stream_id);
-            drop(m);
-            self.enqueue_cancel_bounded(stream_id, "RESOURCE_EXHAUSTED/stream_limit".to_owned())?;
-            return Ok(());
-        }
-
-        // Pending-accept cap: bound memory if the app opens but never accepts.
-        if m.pending_accept.len() >= 2 * self.config.max_streams as usize {
-            self.mark_retired_locked(&mut m, stream_id);
-            drop(m);
-            self.enqueue_cancel_bounded(stream_id, "RESOURCE_EXHAUSTED/pending_accept".to_owned())?;
-            return Ok(());
-        }
-        let st = Stream::new(
-            self.clone(),
-            stream_id,
-            kind,
-            peer_window,
-            self.config.stream_window as usize,
-            POPContext {
-                open_body: f.body,
-                open_payload: payload,
-                open_token: f.token,
-                open_pop: f.pop,
-            },
-            self.signer.clone(),
-        );
-        m.streams.insert(stream_id, st);
-        m.pending_accept.push_back(stream_id);
-        drop(m);
-        self.accept_notify.notify_waiters();
-        Ok(())
-    }
-}
-
-pub struct Session {
-    proto: Arc<SessionCore>,
-    tasks: Mutex<Vec<JoinHandle<()>>>,
-}
-
 async fn session_hello<IO>(
     config: &TransportConfig,
     reader: &mut FrameReader<tokio::io::ReadHalf<IO>>,
     writer: &FrameWriter,
-) -> Result<Hello, AegisError>
+) -> Result<PeerLimit, AegisError>
 where
     IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -902,7 +69,7 @@ where
         }
     };
 
-    if f.ty != FrameType::SessionInit as u8 || f.body.len() != HEADER_LEN {
+    if f.ty != FrameType::SessionInit as u8 || f.body.len() != HELLO_LEN {
         return Err(AegisError::bare(ErrorCode::BAD_HELLO));
     }
 
@@ -931,7 +98,9 @@ where
     {
         return Err(AegisError::msg(ErrorCode::BAD_HELLO, "FEATURES"));
     }
-    Ok(Hello {
+    let bidi = (negotiated & FEATURE_BIDI) != 0;
+    Ok(PeerLimit {
+        bidi,
         negotiated_features: negotiated,
         peer_max_frame: max_frame,
         peer_window: window,
@@ -939,195 +108,1321 @@ where
     })
 }
 
-async fn reader_task<IO>(core: Arc<SessionCore>, mut reader: FrameReader<IO>)
-where
-    IO: tokio::io::AsyncRead + Unpin + Send + 'static,
-{
-    while !core.has_stopped() {
-        match reader
-            .read_frame(
-                Some(core.config.handshake_timeout),
-                Some(core.config.frame_timeout),
-                core.config.max_frame,
-            )
-            .await
-        {
-            Ok(RecvOutcome::Frame(f)) => {
-                if let Err(e) = core.dispatch(f) {
-                    core.request_stop(e);
-                    return;
-                }
-            }
-            Ok(RecvOutcome::Closed(reason)) => {
-                core.request_stop(AegisError::msg(ErrorCode::READ_CLOSED, reason))
-            }
-            Err(e) => {
-                core.request_stop(e);
-                return;
-            }
-        }
+pub trait NonceSource: Send {
+    fn next_nonce(&mut self) -> Result<[u8; PING_NONCE_BYTES], AegisError>;
+}
+
+#[derive(Debug, Default)]
+pub struct OsNonceSource;
+
+impl NonceSource for OsNonceSource {
+    fn next_nonce(&mut self) -> Result<[u8; PING_NONCE_BYTES], AegisError> {
+        let mut n = [0u8; PING_NONCE_BYTES];
+        getrandom::getrandom(&mut n)
+            .map_err(|e| AegisError::msg(ErrorCode::INTERNAL, format!("rng: {e}")))?;
+        Ok(n)
     }
 }
 
-async fn ctl_task(core: Arc<SessionCore>) {
-    loop {
-        let notified = core.ctl_notify.notified();
-        tokio::pin!(notified);
-        let work = {
-            if core.has_stopped() {
-                return;
+#[derive(Debug, Clone)]
+pub enum RetiredOutcome {
+    Closed,
+    Reset(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Handshaking,
+    Active,
+    Closing,
+    Closed,
+}
+
+enum PhaseState {
+    Active { next_ping: Instant },
+    Closing { error: AegisError },
+    Closed { error: AegisError },
+}
+
+#[derive(Debug, Clone)]
+pub struct PeerLimit {
+    pub peer_max_streams: u32,
+    pub peer_max_frame: usize,
+    pub negotiated_features: u32,
+    pub peer_window: u32,
+    pub bidi: bool,
+}
+
+pub struct ChannelContext {
+    pub open_body: Bytes,
+    pub open_payload: Bytes,
+    pub open_token: Bytes,
+    pub open_pop: Bytes,
+}
+
+/// Driver-facing instruction produced by `SessionControl::handle_frame` /
+/// `handle_timeout`. The driver performs the actual per-stream mutation.
+pub enum InboundAction {
+    /// Deliver `chunk` to `sid`. Driver looks up `Stream` and calls `deliver`.
+    StreamData { stream_id: u32, chunk: StreamChunk },
+    /// Apply `credits` to `sid`. Driver looks up `Stream` and calls `apply_credit`.
+    StreamCredit { stream_id: u32, credits: u32 },
+    /// Peer requested reset for `sid`.
+    ResetStream { stream_id: u32, reason: String },
+
+    /// Session has fully stopped. Driver should fail every stream.
+    SessionFailed { error: AegisError },
+
+    // / Peer opened `sid`. Driver creates a `Stream` from these fields.
+    NewPeerStream {
+        stream_id: u32,
+        kind: String,
+        channel_context: ChannelContext,
+    },
+}
+
+/// Result of `SessionControl::open_stream`. Driver creates `Stream` from this.
+pub struct OpenResult {
+    pub stream_id: u32,
+    pub kind: String,
+    pub peer_window: u32,
+    pub channel_context: ChannelContext,
+    pub frame: Frame,
+}
+
+pub struct SessionControl {
+    config: TransportConfig,
+    registry: FrameRegistry,
+    tls_context: TlsContext,
+    rate: RateLimiter,
+    phase: PhaseState,
+
+    next_sid: u32,
+    last_peer_sid: u32,
+    stale_bytes: usize,
+
+    retired_map: HashMap<u32, RetiredOutcome>,
+    retired_order: VecDeque<u32>,
+    pending_accept: VecDeque<u32>,
+
+    pong: Option<[u8; PING_NONCE_BYTES]>,
+    cancels: HashMap<u32, String>,
+    cancel_order: VecDeque<u32>,
+    credits: HashMap<u32, u32>,
+    credit_order: VecDeque<u32>,
+    outstanding_pings: VecDeque<[u8; PING_NONCE_BYTES]>,
+    ping_outbox: VecDeque<Frame>,
+
+    nonces: Box<dyn NonceSource>,
+    cert_expiry: Option<i64>,
+    pear_limit: PeerLimit,
+    close_frame: Option<Frame>,
+}
+
+impl SessionControl {
+    pub fn phase(&self) -> Phase {
+        match self.phase {
+            PhaseState::Active { .. } => Phase::Active,
+            PhaseState::Closing { .. } => Phase::Closing,
+            PhaseState::Closed { .. } => Phase::Closed,
+        }
+    }
+    pub fn closed(&self) -> bool {
+        matches!(self.phase, PhaseState::Closed { .. })
+    }
+    pub fn stopped(&self) -> bool {
+        matches!(
+            self.phase,
+            PhaseState::Closing { .. } | PhaseState::Closed { .. }
+        )
+    }
+    pub fn close_error(&self) -> AegisError {
+        match &self.phase {
+            PhaseState::Closing { error } | PhaseState::Closed { error } => {
+                AegisError::msg(ErrorCode::CONNECTION_CLOSED, error.to_string())
             }
-            let mut ctl = core.ctl.lock().unwrap();
-            if let Some(nonce) = ctl.pong.take() {
-                Some(Ok(make_pong(nonce)))
-            } else if let Some(&sid) = ctl.cancels.keys().next() {
-                let reason = ctl.cancels.remove(&sid).unwrap();
-                Some(Ok(make_cancel(sid, &reason)))
-            } else if let Some(&sid) = ctl.credits.keys().next() {
-                let amount = ctl.credits.remove(&sid).unwrap();
-                Some(make_window_update(sid, amount))
-            } else {
-                notified.as_mut().enable();
-                None
+            _ => AegisError::bare(ErrorCode::CONNECTION_CLOSED),
+        }
+    }
+    pub fn config(&self) -> &TransportConfig {
+        &self.config
+    }
+    pub fn is_client(&self) -> bool {
+        self.tls_context.is_client()
+    }
+    pub fn peer_window(&self) -> u32 {
+        self.pear_limit.peer_window
+    }
+    pub fn bidi(&self) -> bool {
+        self.pear_limit.bidi
+    }
+    pub fn peer_max_frame(&self) -> usize {
+        self.pear_limit.peer_max_frame
+    }
+    pub fn peer_max_streams(&self) -> u32 {
+        self.pear_limit.peer_max_streams
+    }
+    pub fn peer_max_streams_cap(&self) -> usize {
+        self.pear_limit
+            .peer_max_streams
+            .min(self.config.max_streams) as usize
+    }
+
+    pub fn negotiated_features(&self) -> u32 {
+        self.pear_limit.negotiated_features
+    }
+
+    pub fn peer_limit(&self) -> &PeerLimit {
+        &self.pear_limit
+    }
+
+    pub fn is_retired(&self, sid: u32) -> bool {
+        self.retired_map.contains_key(&sid)
+    }
+
+    pub fn has_pending_transmit(&self) -> bool {
+        self.close_frame.is_some()
+            || self.pong.is_some()
+            || !self.ping_outbox.is_empty()
+            || !self.cancels.is_empty()
+            || !self.credits.is_empty()
+    }
+
+    fn note_stale(&mut self, len: usize, what: &str) -> Result<(), AegisError> {
+        self.stale_bytes = self.stale_bytes.saturating_add(len);
+        if self.stale_bytes > MAX_STALE_BYTES {
+            return Err(AegisError::msg(ErrorCode::EPOCH_STALE, what));
+        }
+        Ok(())
+    }
+    pub fn on_read_error(&mut self, err: AegisError) {
+        self.fail(err);
+    }
+    pub fn on_write_error(&mut self, err: AegisError) {
+        self.fail(err);
+    }
+
+    fn dispatch_active(
+        &mut self,
+        frame: Frame,
+        now: Instant,
+    ) -> Result<Vec<InboundAction>, AegisError> {
+        self.rate.charge()?;
+        let mut actions = Vec::new();
+        match frame.ty {
+            x if x == FrameType::SessionInit as u8 => {
+                return Err(AegisError::bare(ErrorCode::DUPLICATE_HELLO));
             }
+            x if x == FrameType::Data as u8 => {
+                return Err(AegisError::bare(ErrorCode::BAD_FRAME_LENGTH));
+            }
+            x if x == FrameType::StreamData as u8 => {
+                if self.retired_map.contains_key(&frame.stream_id) {
+                    self.note_stale(frame.payload_len(), "STREAM_DATA")?;
+                    return Ok(actions);
+                }
+                let stream_id = frame.stream_id;
+                let chunk = parse_stream_data(&frame)?;
+                actions.push(InboundAction::StreamData { stream_id, chunk });
+            }
+            x if x == FrameType::WindowUpdate as u8 => {
+                if self.retired_map.contains_key(&frame.stream_id) {
+                    self.note_stale(frame.payload_len(), "WINDOW_UPDATE")?;
+                    return Ok(actions);
+                }
+                let (_, credits) = parse_window_update(&frame)?;
+                actions.push(InboundAction::StreamCredit {
+                    stream_id: frame.stream_id,
+                    credits,
+                });
+            }
+            x if x == FrameType::OpenStream as u8 => {
+                if let Some(action) = self.on_open_stream(frame, now)? {
+                    actions.push(action);
+                }
+            }
+            x if x == FrameType::Ping as u8 => {
+                let nonce: [u8; PING_NONCE_BYTES] = frame
+                    .body
+                    .get(..PING_NONCE_BYTES)
+                    .and_then(|s| s.try_into().ok())
+                    .ok_or_else(|| AegisError::bare(ErrorCode::BAD_FRAME_LENGTH))?;
+                self.pong = Some(nonce)
+            }
+            x if x == FrameType::Pong as u8 => {
+                if frame.body.len() != PING_NONCE_BYTES {
+                    return Err(AegisError::bare(ErrorCode::BAD_FRAME_LENGTH));
+                }
+                let nonce: [u8; PING_NONCE_BYTES] = frame.body[..]
+                    .try_into()
+                    .map_err(|_| AegisError::bare(ErrorCode::BAD_FRAME_LENGTH))?;
+                match self.outstanding_pings.iter().position(|n| *n == nonce) {
+                    Some(i) => {
+                        self.outstanding_pings.remove(i);
+                    }
+                    None => return Err(AegisError::bare(ErrorCode::UNSOLICITED_PONG)),
+                }
+            }
+            x if x == FrameType::Cancel as u8 => {
+                let reason = parse_reason(&frame.body)?;
+                if self.retired_map.contains_key(&frame.stream_id) {
+                    self.note_stale(frame.payload_len(), "CANCEL")?;
+                    return Ok(actions);
+                }
+
+                actions.push(InboundAction::ResetStream {
+                    stream_id: frame.stream_id,
+                    reason: format!("peer:{reason}"),
+                });
+            }
+            x if x == FrameType::Close as u8 => {
+                let _ = parse_reason(&frame.body);
+                return Err(AegisError::bare(ErrorCode::PEER_CLOSE));
+            }
+            x if x == FrameType::Error as u8 => {
+                let error = parse_error_body(&frame.body)
+                    .unwrap_or(AegisError::msg(ErrorCode::PEER_ERROR, "PEER_ERROR"));
+                return Err(error);
+            }
+            _ => return Err(AegisError::bare(ErrorCode::UNKNOWN_FRAME_TYPE)),
+        }
+        Ok(actions)
+    }
+
+    fn on_open_stream(
+        &mut self,
+        frame: Frame,
+        _now: Instant,
+    ) -> Result<Option<InboundAction>, AegisError> {
+        let is_client = self.tls_context.is_client();
+        let stream_id: u32 = frame.stream_id;
+        let (kind, payload) = parse_open_stream_body(&frame.body)?;
+        let expected_parity = if is_client { 0 } else { 1 };
+
+        if is_client && !self.bidi() {
+            return Err(AegisError::bare(ErrorCode::UNEXPECTED_OPEN));
+        }
+        if stream_id % 2 != expected_parity || stream_id <= self.last_peer_sid {
+            return Err(AegisError::bare(ErrorCode::BAD_STREAM_ID));
+        }
+
+        self.last_peer_sid = stream_id;
+        if self.retired_map.contains_key(&stream_id) {
+            return Err(AegisError::bare(ErrorCode::BAD_STREAM_ID));
+        }
+
+        Ok(Some({
+            InboundAction::NewPeerStream {
+                stream_id,
+                kind,
+                channel_context: ChannelContext {
+                    open_payload: payload,
+                    open_body: frame.body,
+                    open_pop: frame.pop,
+                    open_token: frame.token,
+                },
+            }
+        }))
+    }
+
+    /// Priority: Close > SessionInit > Pong > Ping > Cancel > WindowUpdate.
+    pub fn poll_transmit(&mut self) -> Option<Frame> {
+        if let Some(f) = self.close_frame.take() {
+            return Some(f);
+        }
+        if self.stopped() {
+            return None;
+        }
+        if let Some(nonce) = self.pong.take() {
+            return Some(make_pong(nonce));
+        }
+        if let Some(f) = self.ping_outbox.pop_front() {
+            return Some(f);
+        }
+
+        while let Some(stream_id) = self.cancel_order.pop_front() {
+            if let Some(reason) = self.cancels.remove(&stream_id) {
+                return Some(make_cancel(stream_id, &reason));
+            }
+        }
+
+        while let Some(stream_id) = self.credit_order.pop_front() {
+            if let Some(amount) = self.credits.remove(&stream_id) {
+                if let Ok(frame) = make_window_update(stream_id, amount) {
+                    return Some(frame);
+                }
+            }
+        }
+
+        None
+    }
+
+    pub fn mark_retired(&mut self, sid: u32, outcome: RetiredOutcome) {
+        let is_new = !self.retired_map.contains_key(&sid);
+        self.retired_map.insert(sid, outcome);
+        if is_new {
+            self.retired_order.push_back(sid);
+            let cap = RETIRED_RING_FACTOR * self.config.max_streams as usize;
+            while self.retired_order.len() > cap {
+                if let Some(old) = self.retired_order.pop_front() {
+                    self.retired_map.remove(&old);
+                }
+            }
+        }
+    }
+    pub fn poll_timeout(&self, now: Instant, unix: i64) -> Option<Instant> {
+        if self.stopped() {
+            return None;
+        }
+        let mut earliest: Option<Instant> = None;
+        let mut consider = |t: Instant| {
+            earliest = Some(match earliest {
+                Some(c) => c.min(t),
+                None => t,
+            });
         };
-        match work {
-            Some(Ok(frame)) => {
-                if let Err(e) = core.writer.write_boxed(&frame, None).await {
-                    core.request_stop(e);
-                    return;
-                }
+
+        if let Some(deadline) = self.cert_expiry {
+            if unix >= deadline {
+                consider(now);
+            } else {
+                let sleep_s = ((deadline - unix) as u64).min(30);
+                consider(now + Duration::from_secs(sleep_s));
             }
-            Some(Err(err)) => {
-                core.request_stop(err);
-                return;
+        }
+        match &self.phase {
+            PhaseState::Active { next_ping, .. } => consider(*next_ping),
+            _ => return None,
+        }
+        earliest
+    }
+
+    pub fn on_eof(&mut self, reason: String) {
+        match self.phase {
+            PhaseState::Active { .. } => {
+                self.fail(AegisError::msg(ErrorCode::READ_CLOSED, reason));
             }
-            None => notified.await,
+            _ => {}
         }
     }
-}
 
-async fn ping_task(core: Arc<SessionCore>) {
-    let mut tick = tokio::time::interval(Duration::from_secs(1));
-    let mut next_ping = Instant::now() + core.config.ping_interval;
-    let mut stop_rx = core.stop_rx.clone();
-
-    loop {
-        tokio::select! {
-         _ = stop_rx.changed() => return,
-         _ = tick.tick() => {
-            core.sweep_idle();
-            if Instant::now() > next_ping {
-                match random_nonce() {
-                    Ok(nonce) => {
-                        {
-                            let mut ctl = core.ctl.lock().unwrap();
-                            if ctl.outstanding_pings.len() >= MAX_OUTSTANDING_PINGS {
-                                drop(ctl);
-                                core.request_stop(AegisError::bare(ErrorCode::PING_TIMEOUT));
-                                return;
-                            }
-                            ctl.outstanding_pings.push_back(nonce);
-                        }
-
-                        if let Err(e) = core.writer.write_boxed(&make_ping(nonce), None).await {
-                            core.request_stop(e);
-                            return;
-                        }
-                        next_ping = Instant::now() + core.config.ping_interval;
-                    }
-                    Err(e) => {
-                        core.request_stop(e);
-                        return;
-                    }
-                }
-            }
-         }
-
-        }
-    }
-}
-
-async fn expiry_task(core: Arc<SessionCore>) {
-    if core.tls_context.not_after <= 0 {
-        return;
-    }
-    let deadline_s = core
-        .tls_context
-        .not_after
-        .saturating_sub(core.tls_context.clock_skew.as_secs() as i64);
-    let mut stop_rx = core.stop_rx.clone();
-
-    loop {
-        let now_s = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        if now_s >= deadline_s {
-            core.request_stop(AegisError::bare(ErrorCode::CERT_EXPIRED));
+    pub fn on_timeout(&mut self, now: Instant, unix: i64) {
+        if self.stopped() {
             return;
         }
-        let sleep_s = ((deadline_s - now_s) as u64).min(30);
-        tokio::select! {
-            _ = stop_rx.changed() => return ,
-            _ = tokio::time::sleep(Duration::from_secs(sleep_s)) => {}
+        if let Some(deadline) = self.cert_expiry {
+            if unix >= deadline {
+                return self.fail(AegisError::bare(ErrorCode::CERT_EXPIRED));
+            }
+        }
+        let next_ping = match &self.phase {
+            PhaseState::Active { next_ping, .. } => *next_ping,
+            _ => return,
+        };
+
+        if now < next_ping {
+            return;
+        }
+        if self.outstanding_pings.len() > MAX_OUTSTANDING_PINGS {
+            self.fail(AegisError::bare(ErrorCode::PING_TIMEOUT));
+            return;
+        }
+
+        match self.nonces.next_nonce() {
+            Ok(nonce) => {
+                self.outstanding_pings.push_back(nonce);
+                self.ping_outbox.push_back(make_ping(nonce));
+                if let PhaseState::Active { next_ping, .. } = &mut self.phase {
+                    *next_ping = now + self.config.ping_interval;
+                }
+            }
+            Err(e) => self.fail(e),
         }
     }
+
+    pub fn on_frame(
+        &mut self,
+        frame: Frame,
+        now: Instant,
+    ) -> Result<Vec<InboundAction>, AegisError> {
+        match self.phase {
+            PhaseState::Active { .. } => match self.dispatch_active(frame, now) {
+                Ok(a) => Ok(a),
+                Err(e) => {
+                    self.fail(e.clone());
+                    Err(e)
+                }
+            },
+            PhaseState::Closing { .. } | PhaseState::Closed { .. } => Ok(vec![]),
+        }
+    }
+
+    // ─── Outbound ───
+    pub fn open_stream(
+        &mut self,
+        kind: &str,
+        payload: Bytes,
+        token: Bytes,
+        pop: Bytes,
+    ) -> Result<OpenResult, AegisError> {
+        let can_init = self.tls_context.is_client() || self.bidi();
+        if !can_init {
+            return Err(AegisError::caller("cannot initiate streams"));
+        }
+
+        let stream_id = self.next_sid;
+        if stream_id > MAX_STREAM_ID {
+            return Err(AegisError::caller("STREAM_ID_EXHAUSTED"));
+        }
+        let frame = make_open_stream(stream_id, kind, payload.clone(), token.clone(), pop.clone())?;
+        if frame.payload_len() > self.peer_max_frame() {
+            return Err(AegisError::caller("FRAME_TOO_LARGE_FOR_PEER"));
+        }
+        self.registry.require(frame.ty)?.validate(&frame)?;
+        self.next_sid = stream_id + 2;
+
+        let channel_context = ChannelContext {
+            open_body: frame.body.clone(),
+
+            open_payload: payload,
+            open_token: token,
+            open_pop: pop,
+        };
+
+        Ok(OpenResult {
+            stream_id,
+            kind: kind.to_owned(),
+            peer_window: self.peer_window(),
+            channel_context,
+            frame,
+        })
+    }
+
+    pub fn grant_window(&mut self, sid: u32, amount: u32) {
+        if amount == 0 || self.stopped() || self.cancels.contains_key(&sid) {
+            return;
+        }
+        use std::collections::hash_map::Entry;
+        match self.credits.entry(sid) {
+            Entry::Occupied(mut e) => {
+                let upd = e.get().saturating_add(amount).min(MAX_WINDOW_CREDIT);
+                *e.get_mut() = upd;
+            }
+            Entry::Vacant(e) => {
+                e.insert(amount.min(MAX_WINDOW_CREDIT));
+                self.credit_order.push_back(sid);
+            }
+        }
+    }
+
+    pub fn enqueue_cancel_bounded(&mut self, sid: u32, reason: String) -> Result<(), AegisError> {
+        let cap = (RETIRED_RING_FACTOR * self.config.max_streams as usize).max(64);
+        self.credits.remove(&sid);
+        self.credit_order.retain(|&id| id != sid);
+
+        if !self.cancels.contains_key(&sid) {
+            if self.cancels.len() > cap {
+                return Err(AegisError::msg(ErrorCode::RATE_LIMIT, "OPEN_FLOOD"));
+            }
+            self.cancel_order.push_back(sid);
+        }
+        self.cancels.insert(sid, reason);
+        Ok(())
+    }
+
+    pub fn take_pending_accept(&mut self) -> Option<u32> {
+        self.pending_accept.pop_front()
+    }
+    /// Control-side reset bookkeeping. Driver resets the `Stream` separately.
+    pub fn reset_stream(&mut self, sid: u32, reason: &str, notify: bool) {
+        let safe = safe_text(reason, MAX_MESSAGE);
+        self.mark_retired(sid, RetiredOutcome::Reset(safe.clone()));
+        self.cancels.remove(&sid);
+        self.cancel_order.retain(|&id| id != sid);
+        self.credits.remove(&sid);
+        self.credit_order.retain(|&id| id != sid);
+
+        if notify && !self.stopped() {
+            if let Err(e) = self.enqueue_cancel_bounded(sid, safe) {
+                self.fail(e);
+            }
+        }
+    }
+
+    pub fn close(&mut self, reason: &str) {
+        self.fail(AegisError::msg(ErrorCode::CLOSED, reason));
+    }
+
+    pub fn fail(&mut self, error: AegisError) {
+        if self.stopped() {
+            return;
+        }
+        self.ping_outbox.clear();
+        self.pong = None;
+        self.cancels.clear();
+        self.cancel_order.clear();
+        self.credits.clear();
+        self.credit_order.clear();
+        self.pending_accept.clear();
+
+        self.close_frame = Some(make_close(&error.to_string()));
+
+        let reset_reason = safe_text(&format!("closed:{error}"), MAX_MESSAGE);
+        let sids: Vec<u32> = self.retired_map.keys().copied().collect();
+        let _ = sids;
+        for sid in std::mem::take(&mut self.retired_map).into_keys() {
+            self.mark_retired(sid, RetiredOutcome::Reset(reset_reason.clone()));
+        }
+        self.phase = PhaseState::Closing { error: error };
+    }
+
+    pub fn mark_closed(&mut self) {
+        let err = match &self.phase {
+            PhaseState::Closing { error } | PhaseState::Closed { error } => error.clone(),
+            _ => AegisError::bare(ErrorCode::CLOSED),
+        };
+        self.phase = PhaseState::Closed { error: err };
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TlsContext {
+    pub not_after: i64,
+    pub clock_skew: Duration,
+    pub role: Role,
+}
+impl TlsContext {
+    pub fn is_client(&self) -> bool {
+        self.role == Role::Client
+    }
+}
+
+pub enum WriteCmd {
+    Frame {
+        frame: Frame,
+        ack: Option<oneshot::Sender<Result<(), AegisError>>>,
+    },
+    Close {
+        frame: Frame,
+    },
+    Shutdown,
+}
+
+struct SessionShared {
+    control: Mutex<SessionControl>,
+    streams: Mutex<HashMap<u32, Arc<Stream>>>,
+    pending_accept: Mutex<VecDeque<u32>>,
+    write_tx: mpsc::Sender<WriteCmd>,
+    closed_tx: watch::Sender<Option<AegisError>>,
+    accept_notify: Notify,
+    timer_kick: Notify,
+    tx_kick: Notify,
+    signer: Arc<dyn StreamSigner>,
+    now_fn: Box<dyn Fn() -> Instant + Send + Sync>,
+    unix_fn: Box<dyn Fn() -> i64 + Send + Sync>,
+    failed_once: AtomicBool,
+    op_timeout: Duration,
+    stream_window: usize,
+    stream_idle_timeout: Duration,
+}
+
+impl SessionShared {
+    fn now(&self) -> Instant {
+        (self.now_fn)()
+    }
+    fn unix(&self) -> i64 {
+        (self.unix_fn)()
+    }
+
+    fn conn_closed_error(&self) -> AegisError {
+        self.control.lock().unwrap().close_error()
+    }
+
+    fn note_tx_kick(&self) {
+        self.tx_kick.notify_one();
+    }
+    fn note_timer_kick(&self) {
+        self.timer_kick.notify_one();
+    }
+    pub(crate) fn maybe_retire_stream(&self, sid: u32) {
+        let is_done = {
+            let streams = self.streams.lock().unwrap();
+            streams
+                .get(&sid)
+                .map_or(false, |s| s.inner.lock().unwrap().is_done())
+        };
+
+        if is_done {
+            let mut streams = self.streams.lock().unwrap();
+            if streams
+                .get(&sid)
+                .map_or(false, |s| s.inner.lock().unwrap().is_done())
+            {
+                streams.remove(&sid);
+                let mut ctl = self.control.lock().unwrap();
+                ctl.mark_retired(sid, RetiredOutcome::Closed);
+                ctl.credits.remove(&sid);
+                ctl.credit_order.retain(|&id| id != sid);
+            }
+        }
+    }
+    /// Called after every control mutation. Propagates stop to all streams.
+    fn maybe_handle_stop(&self) {
+        let err = {
+            let ctl = self.control.lock().unwrap();
+            if !ctl.stopped() {
+                return;
+            }
+            ctl.close_error()
+        };
+        if self
+            .failed_once
+            .swap(true, std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+
+        let drained: Vec<(u32, Arc<Stream>)> = self.streams.lock().unwrap().drain().collect();
+        for (_sid, stream) in drained {
+            stream.inner.lock().unwrap().reset(&err.to_string());
+            stream.send_notify.notify_waiters();
+            stream.recv_notify.notify_waiters();
+        }
+        self.accept_notify.notify_waiters();
+    }
+
+    fn sweep_idle_streams(&self, now: Instant) {
+        let live: Vec<(u32, Arc<Stream>)> = self
+            .streams
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(sid, s)| (*sid, s.clone()))
+            .collect();
+        let mut idle = Vec::new();
+        for (sid, stream) in live {
+            let idle_now = stream
+                .inner
+                .lock()
+                .unwrap()
+                .is_idle(now, self.stream_idle_timeout);
+            if idle_now {
+                idle.push(sid);
+            }
+        }
+        for sid in idle {
+            self.reset_stream(sid, "idle_timeout", true);
+        }
+    }
+
+    /// Reset a stream: mutate the machine, then control-side bookkeeping.
+    fn reset_stream(&self, sid: u32, reason: &str, notify: bool) {
+        let handle = self.streams.lock().unwrap().remove(&sid);
+        if let Some(h) = handle {
+            h.inner.lock().unwrap().reset(reason);
+            h.send_notify.notify_waiters();
+            h.recv_notify.notify_waiters();
+        }
+        let mut ctl = self.control.lock().unwrap();
+        ctl.reset_stream(sid, reason, notify);
+        drop(ctl);
+        self.note_tx_kick();
+        self.maybe_handle_stop();
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StreamState {
+    Open,
+    HalfClosedLocal,
+    HalfClosedRemote,
+    Closed,
+    Reset,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendCheck {
+    /// Seq is reserved; caller must commit before releasing `send_lock`.
+    Ready { seq: u64 },
+    /// Flow-control window full; caller should wait for a credit event.
+    Blocked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamRecv {
+    Data(Bytes),
+    Eof,
+    WouldBlock,
+}
+
+pub struct StreamInner {
+    stream_id: u32,
+    kind: String,
+    peer_window: u32,
+    recv_window: usize,
+    channel_context: ChannelContext,
+
+    send_seq: u64,
+    send_sent: u64,
+    send_granted: u64,
+    recv_seq: u64,
+    recv_buffered: usize,
+    send_fin: bool,
+    remote_fin: bool,
+    reset: Option<String>,
+    last_active: Instant,
+    buf: VecDeque<(Bytes, bool)>,
+}
+
+impl StreamInner {
+    pub fn new(
+        stream_id: u32,
+        kind: String,
+        peer_window: u32,
+        recv_window: usize,
+        channel_context: ChannelContext,
+        now: Instant,
+    ) -> Self {
+        Self {
+            stream_id,
+            kind,
+            peer_window,
+            recv_window,
+            channel_context,
+            send_seq: 0,
+            send_sent: 0,
+            send_granted: 0,
+            recv_seq: 0,
+            recv_buffered: 0,
+            send_fin: false,
+            remote_fin: false,
+            reset: None,
+            last_active: now,
+            buf: VecDeque::new(),
+        }
+    }
+    pub fn stream_id(&self) -> u32 {
+        self.stream_id
+    }
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+    pub fn channel_context(&self) -> &ChannelContext {
+        &self.channel_context
+    }
+    pub fn last_active(&self) -> Instant {
+        self.last_active
+    }
+    pub fn peer_window(&self) -> u32 {
+        self.peer_window
+    }
+
+    pub fn send_closed(&self) -> bool {
+        self.send_fin || self.reset.is_some()
+    }
+    pub fn is_reset(&self) -> bool {
+        self.reset.is_some()
+    }
+
+    pub fn state(&self) -> StreamState {
+        if self.reset.is_some() {
+            return StreamState::Reset;
+        }
+        let lc = self.send_fin;
+        let rc = self.remote_fin && self.buf.is_empty();
+        match (lc, rc) {
+            (true, true) => StreamState::Closed,
+            (true, false) => StreamState::HalfClosedLocal,
+            (false, true) => StreamState::HalfClosedRemote,
+            (false, false) => StreamState::Open,
+        }
+    }
+
+    pub fn is_done(&self) -> bool {
+        matches!(self.state(), StreamState::Closed | StreamState::Reset)
+    }
+
+    pub fn is_idle(&self, now: Instant, limit: Duration) -> bool {
+        now.saturating_duration_since(self.last_active) > limit
+    }
+
+    pub fn has_buffered_or_eof(&self) -> bool {
+        !self.buf.is_empty() || self.remote_fin || self.reset.is_some()
+    }
+
+    pub fn available_send_window(&self) -> u64 {
+        let in_flight = self.send_sent.saturating_sub(self.send_granted);
+        (self.peer_window as u64).saturating_sub(in_flight)
+    }
+
+    pub fn max_chunk(&self, peer_max_frame: usize) -> usize {
+        let overhead = FIXED_OVERHEAD + STREAM_MAC_BYTES + 8;
+        let room = peer_max_frame.saturating_sub(overhead);
+        MAX_CHUNK_BYTES.min(self.peer_window as usize).min(room)
+    }
+
+    /// Phase 1 of `send`. Pure check; caller holds `send_lock` so `send_seq`
+    /// cannot advance between this and `commit_send`.
+    pub fn check_send(
+        &self,
+        n: usize,
+        fin: bool,
+        peer_max_frame: usize,
+    ) -> Result<SendCheck, AegisError> {
+        if n > MAX_CHUNK_BYTES {
+            return Err(AegisError::msg(ErrorCode::BAD_CHUNK, "CHUNK_TOO_LARGE"));
+        }
+        if n == 0 && !fin {
+            return Err(AegisError::msg(ErrorCode::BAD_CHUNK, "EMPTY_CHUNK"));
+        }
+        if let Some(r) = &self.reset {
+            return Err(AegisError::msg(ErrorCode::RESET, r.clone()));
+        }
+        if self.send_fin {
+            return Err(AegisError::msg(ErrorCode::RESET, "SEND_CLOSED"));
+        }
+        if n > self.peer_window as usize {
+            return Err(AegisError::msg(ErrorCode::COUNTER_EXHAUSTED, ""));
+        }
+        if FIXED_OVERHEAD + STREAM_MAC_BYTES + 8 + n > peer_max_frame {
+            return Err(AegisError::msg(
+                ErrorCode::BAD_FRAME_LENGTH,
+                "FRAME_TOO_LARGE_FOR_PEER",
+            ));
+        }
+        if self.send_seq > MAX_SEQ {
+            return Err(AegisError::msg(
+                ErrorCode::SEQ_EXHAUSTED,
+                self.stream_id.to_string(),
+            ));
+        }
+        let in_flight = self.send_sent.saturating_sub(self.send_granted);
+        if in_flight + (n as u64) > self.peer_window as u64 {
+            return Ok(SendCheck::Blocked);
+        }
+        Ok(SendCheck::Ready { seq: self.send_seq })
+    }
+
+    /// Phase 3 of `send`. Fails if a reset landed between `check_send` and here.
+    pub fn commit_send(
+        &mut self,
+        seq: u64,
+        n: u64,
+        fin: bool,
+        now: Instant,
+    ) -> Result<(), AegisError> {
+        if let Some(r) = &self.reset {
+            return Err(AegisError::msg(ErrorCode::RESET, r.clone()));
+        }
+        if self.send_seq != seq {
+            return Err(AegisError::msg(ErrorCode::BAD_SEQUENCE, "SEQ_STOLEN"));
+        }
+        self.send_seq = seq + 1;
+        self.send_sent += n;
+        if fin {
+            self.send_fin = true;
+        }
+        self.last_active = now;
+        Ok(())
+    }
+
+    /// Inbound chunk — verify before mutate.
+    pub fn deliver(
+        &mut self,
+        signer: &dyn StreamSigner,
+        chunk: StreamChunk,
+        now: Instant,
+    ) -> Result<(), AegisError> {
+        if self.reset.is_some() {
+            return Ok(());
+        }
+        if self.remote_fin {
+            return Err(AegisError::msg(ErrorCode::STREAM_CLOSED, "DATA_AFTER_FIN"));
+        }
+        if chunk.seq != self.recv_seq {
+            return Err(AegisError::msg(
+                ErrorCode::BAD_SEQUENCE,
+                format!("{} != {}", chunk.seq, self.recv_seq),
+            ));
+        }
+        if self.recv_buffered.saturating_add(chunk.data.len()) > self.recv_window {
+            return Err(AegisError::msg(
+                ErrorCode::FLOW_CONTROL,
+                self.stream_id.to_string(),
+            ));
+        }
+        signer
+            .verify(
+                self.stream_id,
+                chunk.seq,
+                chunk.fin,
+                &chunk.data,
+                &chunk.mac,
+            )
+            .map_err(|e| AegisError::msg(ErrorCode::VERIFY_FAILED, e.code.0.to_string()))?;
+        self.recv_seq += 1;
+        self.recv_buffered += chunk.data.len();
+        self.remote_fin = chunk.fin;
+        if !chunk.data.is_empty() {
+            self.buf.push_back((chunk.data, chunk.fin));
+        }
+        self.last_active = now;
+        Ok(())
+    }
+
+    pub fn apply_credit(&mut self, credits: u32, now: Instant) -> Result<(), AegisError> {
+        if self.reset.is_some() {
+            return Ok(());
+        }
+        if self.send_granted.saturating_add(credits as u64) > self.send_sent {
+            return Err(AegisError::msg(
+                ErrorCode::CREDIT_OVERRUN,
+                self.stream_id.to_string(),
+            ));
+        }
+        self.send_granted += credits as u64;
+        self.last_active = now;
+        Ok(())
+    }
+
+    pub fn pop_recv(&mut self, now: Instant) -> Result<StreamRecv, AegisError> {
+        if let Some(r) = &self.reset {
+            return Err(AegisError::msg(ErrorCode::RESET, r.clone()));
+        }
+        if let Some((data, fin)) = self.buf.pop_front() {
+            let len = data.len();
+            self.recv_buffered = self.recv_buffered.saturating_sub(len);
+            self.last_active = now;
+            if fin && len == 0 {
+                return Ok(StreamRecv::Eof);
+            }
+            return Ok(StreamRecv::Data(data));
+        }
+        if self.remote_fin {
+            return Ok(StreamRecv::Eof);
+        }
+        Ok(StreamRecv::WouldBlock)
+    }
+
+    pub fn reset(&mut self, reason: &str) -> String {
+        let safe = safe_text(reason, MAX_MESSAGE);
+        self.reset = Some(safe.clone());
+        self.buf.clear();
+        self.recv_buffered = 0;
+        safe
+    }
+}
+
+pub struct Stream {
+    sid: u32,
+    kind: Arc<str>,
+    inner: Mutex<StreamInner>,
+    send_lock: AsyncMutex<()>,
+    recv_lock: AsyncMutex<()>,
+    send_notify: Notify,
+    recv_notify: Notify,
+    peer_max_frame: usize,
+    shared: Arc<SessionShared>,
+}
+
+impl Stream {
+    fn new(
+        sid: u32,
+        kind: String,
+        inner: StreamInner,
+        peer_max_frame: usize,
+        shared: Arc<SessionShared>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            sid,
+            kind: Arc::from(kind),
+            inner: Mutex::new(inner),
+            send_lock: AsyncMutex::new(()),
+            recv_lock: AsyncMutex::new(()),
+            send_notify: Notify::new(),
+            recv_notify: Notify::new(),
+            peer_max_frame,
+            shared,
+        })
+    }
+    pub fn stream_id(&self) -> u32 {
+        self.sid
+    }
+    pub fn kind(&self) -> &str {
+        &self.kind
+    }
+    pub fn max_chunk(&self) -> usize {
+        self.inner.lock().unwrap().max_chunk(self.peer_max_frame)
+    }
+
+    pub fn state(&self) -> StreamState {
+        self.inner.lock().unwrap().state()
+    }
+
+    pub fn is_reset(&self) -> bool {
+        self.inner.lock().unwrap().is_reset()
+    }
+
+    pub fn send_closed(&self) -> bool {
+        self.inner.lock().unwrap().send_closed()
+    }
+
+    pub fn is_done(&self) -> bool {
+        self.inner.lock().unwrap().is_done()
+    }
+
+    /// Send one authenticated chunk. Returns after the frame is on the wire
+    /// (write-ack semantics, matching the pre-refactor behavior).
+    pub async fn send(
+        self: &Arc<Self>,
+        data: Bytes,
+        fin: bool,
+        timeout: Option<Duration>,
+    ) -> Result<(), AegisError> {
+        let do_send = async {
+            let _send_guard = self.send_lock.lock().await;
+
+            // Pre-commit: wait for flow-control credit.
+            let seq = {
+                let n = self.send_notify.notified();
+                tokio::pin!(n);
+                n.as_mut().enable();
+
+                let mut seq_opt = None;
+                loop {
+                    let check = self.inner.lock().unwrap().check_send(
+                        data.len(),
+                        fin,
+                        self.peer_max_frame,
+                    )?;
+                    match check {
+                        SendCheck::Ready { seq } => {
+                            seq_opt = Some(seq);
+                            break;
+                        }
+                        SendCheck::Blocked => {
+                            if self.shared.control.lock().unwrap().stopped() {
+                                return Err(self.shared.conn_closed_error());
+                            }
+                            n.as_mut().await;
+                            // re-arm the notified future before looping
+                            // (a new Notified is created below)
+                            break;
+                        }
+                    }
+                }
+                // If we hit Blocked above, loop again with a fresh Notified.
+                match seq_opt {
+                    Some(seq) => seq,
+                    None => loop {
+                        let n = self.send_notify.notified();
+                        tokio::pin!(n);
+                        n.as_mut().enable();
+                        let check = self.inner.lock().unwrap().check_send(
+                            data.len(),
+                            fin,
+                            self.peer_max_frame,
+                        )?;
+                        match check {
+                            SendCheck::Ready { seq } => break seq,
+                            SendCheck::Blocked => n.as_mut().await,
+                        }
+                    },
+                }
+            };
+
+            // Reserve write capacity BEFORE signing. Cancellation during
+            // `reserve().await` leaves no state changed.
+            let permit = self
+                .shared
+                .write_tx
+                .reserve()
+                .await
+                .map_err(|_| self.shared.conn_closed_error())?;
+
+            // Sign — OUTSIDE every mutex. Multiple streams sign in parallel.
+            let mac = self.shared.signer.sign(self.sid, seq, fin, &data)?;
+
+            // Commit — synchronous, atomic under machine lock.
+            let frame = {
+                let mut m = self.inner.lock().unwrap();
+                m.commit_send(seq, data.len() as u64, fin, self.shared.now())?;
+                make_stream_data(self.sid, seq, &data, mac, fin)?
+            };
+
+            // Queue (permit already acquired → sync enqueue, no cancellation window).
+            let (ack_tx, ack_rx) = oneshot::channel();
+            permit.send(WriteCmd::Frame {
+                frame,
+                ack: Some(ack_tx),
+            });
+            self.shared.note_tx_kick();
+            // Await write-complete ack.
+            ack_rx
+                .await
+                .map_err(|_| self.shared.conn_closed_error())??;
+
+            // Retires stream if remote EOF was already consumed.
+            self.shared.maybe_retire_stream(self.sid);
+            Ok(())
+        };
+
+        match timeout {
+            None => do_send.await,
+            Some(d) => tokio::time::timeout(d, do_send)
+                .await
+                .map_err(|_| AegisError::bare(ErrorCode::CREDIT_TIMEOUT))?,
+        }
+    }
+
+    pub async fn send_final(
+        self: &Arc<Self>,
+        data: Bytes,
+        timeout: Option<Duration>,
+    ) -> Result<(), AegisError> {
+        self.send(data, true, timeout).await
+    }
+
+    pub async fn recv(
+        self: &Arc<Self>,
+        timeout: Option<Duration>,
+    ) -> Result<Option<Bytes>, AegisError> {
+        let do_recv = async {
+            let _recv_guard = self.recv_lock.lock().await;
+            loop {
+                let n = self.recv_notify.notified();
+                tokio::pin!(n);
+                n.as_mut().enable();
+
+                let res = self.inner.lock().unwrap().pop_recv(self.shared.now());
+                match res {
+                    Ok(StreamRecv::Data(b)) => {
+                        if !b.is_empty() {
+                            self.shared
+                                .control
+                                .lock()
+                                .unwrap()
+                                .grant_window(self.sid, b.len() as u32);
+                            self.shared.note_tx_kick();
+                        }
+                        self.shared.maybe_retire_stream(self.sid);
+                        return Ok(Some(b));
+                    }
+                    Ok(StreamRecv::Eof) => {
+                        self.shared.maybe_retire_stream(self.sid);
+                        return Ok(None);
+                    }
+                    Ok(StreamRecv::WouldBlock) => {
+                        if self.shared.control.lock().unwrap().stopped() {
+                            return Err(self.shared.conn_closed_error());
+                        }
+                        n.as_mut().await;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        };
+
+        match timeout {
+            None => do_recv.await,
+            Some(d) => tokio::time::timeout(d, do_recv)
+                .await
+                .map_err(|_| AegisError::msg(ErrorCode::READ_TIMEOUT, self.sid.to_string()))?,
+        }
+    }
+
+    pub async fn recv_all(
+        self: &Arc<Self>,
+        max_bytes: usize,
+        chunk_timeout: Option<Duration>,
+    ) -> Result<Bytes, AegisError> {
+        let mut out = BytesMut::new();
+        while let Some(chunk) = self.recv(chunk_timeout).await? {
+            if out.len().saturating_add(chunk.len()) > max_bytes {
+                self.cancel("recv_all_limit");
+                return Err(AegisError::msg(ErrorCode::RATE_LIMIT, "RECV_LIMIT"));
+            }
+            out.extend_from_slice(&chunk);
+        }
+        Ok(out.freeze())
+    }
+
+    pub async fn aclose(self: &Arc<Self>, timeout: Option<Duration>) -> Result<(), AegisError> {
+        if self.send_closed() || self.shared.control.lock().unwrap().stopped() {
+            return Ok(());
+        }
+        if self.send(Bytes::new(), true, timeout).await.is_err() && !self.is_reset() {
+            self.cancel("closed");
+        }
+        Ok(())
+    }
+
+    pub fn cancel(self: &Arc<Self>, reason: &str) {
+        self.shared.reset_stream(
+            self.sid,
+            &format!("local:{}", safe_text(reason, MAX_MESSAGE)),
+            true,
+        );
+    }
+}
+
+pub struct Session {
+    shared: Arc<SessionShared>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+    closed_rx: watch::Receiver<Option<AegisError>>,
 }
 
 impl Session {
-    /// Whether the session is closed.
+    /// Clone of the internal `closed` watch receiver. Fires `true` exactly once
+    /// when the session finishes shutting down (supervisor completion or `Drop`).
+    pub fn closed_rx(&self) -> tokio::sync::watch::Receiver<Option<AegisError>> {
+        self.closed_rx.clone()
+    }
+
     pub fn is_closed(&self) -> bool {
-        self.proto.closed_tx.borrow().to_owned()
+        self.closed_rx.borrow().is_some()
     }
-
-    /// Peer SPIFFE ID is not stored here; the TLS layer owns it. Use
-    /// `aegis-tls::TlsConnection::peer_id` before calling `establish`.
     pub fn is_client(&self) -> bool {
-        self.proto.tls_context.is_client()
+        self.shared.control.lock().unwrap().is_client()
+    }
+    pub fn features(&self) -> u32 {
+        self.shared.control.lock().unwrap().negotiated_features()
     }
 
-    /// Negotiated feature bits.
-    pub fn features(&self) -> u32 {
-        self.proto.hello.negotiated_features
+    pub fn active_streams(&self) -> usize {
+        self.shared.streams.lock().unwrap().len()
     }
 
     pub async fn establish<IO>(
         tls_stream: IO,
-        config: TransportConfig,
-        tls: TlsContext,
-        secrets: aegis_crypto::SessionSecrets,
+        tls_context: TlsContext,
+        signer: Arc<dyn StreamSigner>,
     ) -> Result<Self, AegisError>
     where
-        IO: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let (rd, wr) = tokio::io::split(tls_stream);
-        // config
-        config.validate()?;
+        let cert_expiry = (tls_context.not_after > 0).then(|| {
+            tls_context
+                .not_after
+                .saturating_sub(tls_context.clock_skew.as_secs() as i64)
+        });
+        let config = TransportConfig::default();
+        let op_timeout = config.op_timeout;
+        let close_timeout = config.close_write_timeout;
+        let write_timeout = config.write_timeout;
+        let idle_timeout = config.idle_timeout;
+        let frame_timeout = config.frame_timeout;
+
+        let max_frame = config.max_frame;
+        let stream_window = config.stream_window as usize;
+        let stream_idle_timeout = config.stream_idle_timeout;
+        let write_queue = config.tunnel_write_queue.max(19);
+
         let registry = FrameRegistry::default_v4();
+        let (rd, wr) = tokio::io::split(tls_stream);
+        let mut reader = FrameReader::new(rd, registry.clone());
 
-        let rate = Mutex::new(RateLimiter::new(config.frame_rate, config.frame_burst)?);
-        // reader & writer
-        let mut reader: FrameReader<tokio::io::ReadHalf<IO>> =
-            FrameReader::new(rd, registry.clone());
-        let (writer, writer_task) = FrameWriter::new(
-            wr,
-            registry.clone(),
-            config.tunnel_write_queue.max(19),
-            config.write_timeout,
-        );
-
-        // stop events
-        let (stop_tx, stop_rx) = watch::channel(None::<AegisError>);
-        let (close_tx, close_rx) = watch::channel(false);
-
-        let role = if tls.is_client() {
-            Role::Client
-        } else {
-            Role::Server
-        };
-        let (_channel_binding, signer_inner) = secrets.into_parts(role);
-        let signer: Arc<dyn aegis_crypto::StreamSigner> = Arc::new(signer_inner);
+        let (writer, _writer_task) = FrameWriter::new(wr, registry, write_queue, write_timeout);
 
         let hs = tokio::time::timeout(
             config.handshake_timeout,
@@ -1135,7 +1430,7 @@ impl Session {
         )
         .await;
 
-        let hello = match hs {
+        let pear_limit = match hs {
             Ok(Ok(hello)) => hello,
             Ok(Err(e)) => {
                 writer.shutdown(config.close_write_timeout).await;
@@ -1147,115 +1442,88 @@ impl Session {
             }
         };
 
-        let next_sid = if tls.is_client() { 1 } else { 2 };
-        let core = Arc::new(SessionCore {
-            config: config,
-            registry: registry,
-            rate: rate,
-            hello: hello,
-            writer: writer,
-            stopping: AtomicBool::new(false),
-            ctl: Mutex::new(ControlState {
-                pong: None,
-                cancels: HashMap::new(),
-                credits: HashMap::new(),
-                outstanding_pings: VecDeque::new(),
-            }),
-            close_error: Mutex::new(None),
-            stop_rx: stop_rx,
-            stop_tx: stop_tx,
-            closed_rx: close_rx,
+        let (write_tx, write_rx) = mpsc::channel::<WriteCmd>(write_queue);
+        let (closed_tx, closed_rx) = watch::channel::<Option<AegisError>>(None);
 
-            closed_tx: close_tx,
-            ctl_notify: Notify::new(),
+        let rate = RateLimiter::new(config.frame_rate, config.frame_burst)?;
+        let registry = FrameRegistry::default_v4();
+        let nonces = Box::new(OsNonceSource);
+
+        let next_ping = Instant::now() + config.ping_interval;
+        let next_sid = if tls_context.is_client() { 1 } else { 2 };
+
+        let core = Mutex::new(SessionControl {
+            config,
+            registry,
+            cert_expiry,
+            tls_context,
+            phase: PhaseState::Active {
+                next_ping: next_ping,
+            },
+            rate,
+            pear_limit,
+            nonces,
+            next_sid,
+            last_peer_sid: 0,
+            stale_bytes: 0,
+            retired_map: HashMap::new(),
+            retired_order: VecDeque::new(),
+            pending_accept: VecDeque::new(),
+            pong: None,
+            cancels: HashMap::new(),
+            cancel_order: VecDeque::new(),
+            credits: HashMap::new(),
+            credit_order: VecDeque::new(),
+            outstanding_pings: VecDeque::new(),
+            ping_outbox: VecDeque::new(),
+            close_frame: None,
+        });
+
+        let shared = Arc::new(SessionShared {
+            control: core,
+            streams: Mutex::new(HashMap::new()),
+            pending_accept: Mutex::new(VecDeque::new()),
+            write_tx,
+            closed_tx,
             accept_notify: Notify::new(),
-            tls_context: tls,
-            open_lock: AsyncMutex::new(()),
-
-            signer: signer,
-            mux: Mutex::new(MuxState {
-                bidi: false,
-                next_sid: next_sid,
-                last_peer_sid: 0,
-                streams: HashMap::new(),
-                pending_accept: VecDeque::new(),
-                retired_order: VecDeque::new(),
-                retired_set: HashSet::new(),
-                stale_bytes: 0,
+            timer_kick: Notify::new(),
+            tx_kick: Notify::new(),
+            signer,
+            now_fn: Box::new(Instant::now),
+            unix_fn: Box::new(|| {
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0)
             }),
+            failed_once: AtomicBool::new(false),
+            op_timeout,
+            stream_window,
+            stream_idle_timeout,
         });
 
-        let reader_task = tokio::spawn(reader_task(core.clone(), reader));
-        let ctl_task = tokio::spawn(ctl_task(core.clone()));
-        let ping_task = tokio::spawn(ping_task(core.clone()));
-        let expiry_task = tokio::spawn(expiry_task(core.clone()));
+        let reader_handle = tokio::spawn(reader_task(
+            shared.clone(),
+            reader,
+            idle_timeout,
+            frame_timeout,
+            max_frame,
+        ));
+        let writer_handle =
+            tokio::spawn(writer_task(shared.clone(), writer, write_rx, close_timeout));
+        let timer_handle = tokio::spawn(timer_task(shared.clone()));
+        // let reader_abort = reader_handle.abort_handle();
+        // let writer_abort = writer_handle.abort_handle();
 
-        let ctl_abort = ctl_task.abort_handle();
-        let ping_abort = ping_task.abort_handle();
-        let expiry_abort = expiry_task.abort_handle();
-        let reader_abort = reader_task.abort_handle();
+        let session = Session {
+            shared,
+            tasks: Mutex::new(vec![reader_handle, writer_handle, timer_handle]),
+            closed_rx,
+        };
 
-        let s_core = core.clone();
-        let supervisor_task = tokio::spawn(async move {
-            let mut stop_rx = s_core.stop_rx.clone();
-            if stop_rx.borrow().is_none() {
-                if stop_rx.changed().await.is_err() {
-                    return;
-                }
-            }
-            ctl_abort.abort();
-            ping_abort.abort();
-            expiry_abort.abort();
-
-            let err = stop_rx
-                .borrow()
-                .clone()
-                .unwrap_or_else(|| AegisError::msg(ErrorCode::CLOSED, "STOPPED"));
-            if !s_core.writer.is_closed() {
-                let _ = s_core
-                    .writer
-                    .write_boxed(
-                        &make_close(&err.to_string()),
-                        Some(s_core.config.close_write_timeout),
-                    )
-                    .await;
-
-                match err.severity() {
-                    Severity::Fatal => {}
-                    Severity::Recoverable => {}
-                    Severity::Terminal => {}
-                    Severity::Transient => {}
-                }
-            }
-            s_core
-                .writer
-                .shutdown_boxed(s_core.config.close_write_timeout)
-                .await;
-            reader_abort.abort();
-            let streams: Vec<Arc<Stream>> = {
-                let mut m = s_core.mux.lock().unwrap();
-                m.pending_accept.clear();
-                m.streams.drain().map(|(_, v)| v).collect()
-            };
-            for st in streams {
-                st.mark_reset(&format!("closed:{}", err.to_string()));
-            }
-            s_core.accept_notify.notify_waiters();
-            s_core.closed_tx.send_replace(true);
-        });
-        Ok(Self {
-            proto: core,
-            tasks: Mutex::new(vec![
-                reader_task,
-                ctl_task,
-                ping_task,
-                expiry_task,
-                supervisor_task,
-            ]),
-        })
+        Ok(session)
     }
 
-    /// Open a new stream.
     pub async fn open_stream(
         &self,
         kind: &str,
@@ -1264,97 +1532,87 @@ impl Session {
         pop: Bytes,
         timeout: Option<Duration>,
     ) -> Result<Arc<Stream>, AegisError> {
-        let op_timeout: Duration = timeout.unwrap_or(self.proto.config.op_timeout);
+        let eff_timeout = timeout.unwrap_or(self.shared.op_timeout);
+        let do_open = async {
+            // Reserve write capacity FIRST — cancellation here touches no state.
+            let permit = self
+                .shared
+                .write_tx
+                .reserve()
+                .await
+                .map_err(|_| self.shared.conn_closed_error())?;
 
-        let _open_guard = tokio::time::timeout(op_timeout, self.proto.open_lock.lock())
-            .await
-            .map_err(|_| AegisError::bare(ErrorCode::OPEN_TIMEOUT))?;
-
-        if self.proto.has_stopped() {
-            return Err(self.proto.conn_closed_error());
-        }
-        let peer_max_streams = self.proto.hello.peer_max_streams;
-        let peer_window = self.proto.hello.peer_window;
-        let (st, frame) = {
-            let mut m = self.proto.mux.lock().unwrap();
-            let can_init = self.proto.tls_context.is_client() || m.bidi;
-            if !can_init {
-                return Err(AegisError::caller("cannot initiate streams"));
-            }
-            let cap = peer_max_streams.min(self.proto.config.max_streams) as usize;
-            if m.streams.len() >= cap {
-                return Err(AegisError::caller("STREAM_LIMIT"));
-            }
-
-            let sid = m.next_sid;
-            if sid > MAX_STREAM_ID {
-                return Err(AegisError::caller("STREAM_ID_EXHAUSTED"));
-            }
-            let frame = make_open_stream(sid, kind, payload.clone(), token.clone(), pop.clone())?;
-
-            if frame.payload_len() > self.proto.peer_max_frame() {
-                return Err(AegisError::caller("FRAME_TOO_LARGE_FOR_PEER"));
-            }
-
-            self.proto
-                .registry
-                .clone()
-                .require(frame.ty)?
-                .validate(&frame)?;
-
-            m.next_sid = sid + 2;
-            let context = POPContext {
-                open_payload: payload,
-                open_token: token,
-                open_pop: pop.clone(),
-                open_body: frame.body.clone(),
+            let now = self.shared.now();
+            let stream = {
+                let mut streams = self.shared.streams.lock().unwrap();
+                let mut ctl = self.shared.control.lock().unwrap();
+                if ctl.stopped() {
+                    return Err(ctl.close_error());
+                }
+                let cap = ctl.peer_max_streams_cap();
+                if streams.len() >= cap {
+                    return Err(AegisError::caller("STREAM_LIMIT"));
+                }
+                let open = ctl.open_stream(kind, payload, token, pop)?;
+                let peer_max_frame = ctl.peer_max_frame();
+                let inner = StreamInner::new(
+                    open.stream_id,
+                    open.kind.clone(),
+                    open.peer_window,
+                    self.shared.stream_window,
+                    open.channel_context,
+                    now,
+                );
+                let stream = Stream::new(
+                    open.stream_id,
+                    open.kind,
+                    inner,
+                    peer_max_frame,
+                    self.shared.clone(),
+                );
+                streams.insert(open.stream_id, stream.clone());
+                // Enqueue while still holding `ctl` so OpenStream frames enter
+                // `write_tx` in strictly increasing stream_id order.
+                permit.send(WriteCmd::Frame {
+                    frame: open.frame,
+                    ack: None,
+                });
+                stream
             };
-            let st = Stream::new(
-                self.proto.clone(),
-                sid,
-                kind.to_owned(),
-                peer_window,
-                self.proto.config.stream_window as usize,
-                context,
-                self.proto.signer.clone(),
-            );
-            m.streams.insert(sid, st.clone());
-            (st, frame)
+
+            self.shared.note_tx_kick();
+            Ok::<_, AegisError>(stream)
         };
-
-        // Post-commit write governed by connection write_timeout.
-        if let Err(err) = self.proto.write_frame(&frame).await {
-            self.proto.reset_stream(&st, "open_write_failed", false);
-            self.proto.request_stop(err);
-            return Err(self.proto.conn_closed_error());
-        }
-        Ok(st)
+        tokio::time::timeout(eff_timeout, do_open)
+            .await
+            .map_err(|_| AegisError::bare(ErrorCode::OPEN_TIMEOUT))?
     }
-
-    /// Accept the next peer-initiated stream.
     pub async fn accept(&self, timeout: Option<Duration>) -> Result<Arc<Stream>, AegisError> {
         let fut = async {
             loop {
-                let notified = self.proto.accept_notify.notified();
+                let notified = self.shared.accept_notify.notified();
                 tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                // Check role.
                 {
-                    let mut m = self.proto.mux.lock().unwrap();
-                    let can_accept = (!self.proto.tls_context.is_client()) || m.bidi;
+                    let ctl = self.shared.control.lock().unwrap();
+                    let can_accept = !ctl.is_client() || ctl.bidi();
                     if !can_accept {
                         return Err(AegisError::caller("ROLE:accept not negotiated"));
                     }
-                    while let Some(sid) = m.pending_accept.pop_front() {
-                        if let Some(st) = m.streams.get(&sid) {
-                            if !st.is_reset() {
-                                return Ok(st.clone());
-                            }
-                        }
+                    if ctl.stopped() {
+                        return Err(ctl.close_error());
                     }
-                    if self.proto.has_stopped() {
-                        return Err(self.proto.conn_closed_error());
-                    }
-                    notified.as_mut().enable();
                 }
+
+                // Try to take a pending accept.
+                while let Some(sid) = self.shared.pending_accept.lock().unwrap().pop_front() {
+                    if let Some(stream) = self.shared.streams.lock().unwrap().get(&sid).cloned() {
+                        return Ok(stream);
+                    }
+                }
+
                 notified.await;
             }
         };
@@ -1368,33 +1626,519 @@ impl Session {
     }
 
     pub async fn close(&self, reason: &str) {
-        self.proto
-            .request_stop(AegisError::msg(ErrorCode::CLOSED, reason));
+        self.shared.control.lock().unwrap().close(reason);
+        self.shared.note_tx_kick();
+        self.shared.maybe_handle_stop();
         self.wait_closed().await;
     }
 
     pub async fn wait_closed(&self) {
-        let mut rx = self.proto.closed_rx.clone();
-        if *rx.borrow() {
+        let mut rx = self.closed_rx.clone();
+        if rx.borrow().is_some() {
             return;
         }
-        let _ = rx.wait_for(|v| *v).await;
+        let _ = rx.wait_for(|v| v.is_some()).await;
+    }
+}
+
+async fn reader_task<IO>(
+    shared: Arc<SessionShared>,
+    mut reader: FrameReader<IO>,
+    idle_timeout: Duration,
+    frame_timeout: Duration,
+    max_frame: usize,
+) where
+    IO: AsyncRead + Unpin + Send + 'static,
+{
+    loop {
+        let frame = match reader
+            .read_frame(Some(idle_timeout), Some(frame_timeout), max_frame)
+            .await
+        {
+            Ok(RecvOutcome::Frame(f)) => f,
+            Ok(RecvOutcome::Closed(r)) => {
+                shared.control.lock().unwrap().on_eof(r.to_string());
+                shared.note_tx_kick();
+                shared.maybe_handle_stop();
+                return;
+            }
+            Err(e) => {
+                shared.control.lock().unwrap().on_read_error(e);
+                shared.note_tx_kick();
+                shared.maybe_handle_stop();
+                return;
+            }
+        };
+
+        // The guard is dropped at the end of this statement.
+        let result = shared.control.lock().unwrap().on_frame(frame, shared.now());
+
+        let actions = match result {
+            Ok(a) => a,
+            Err(e) => {
+                eprintln!("reader: on_frame failed: {e}"); // temporary
+                shared.note_tx_kick();
+                shared.maybe_handle_stop();
+                return; // session is closing, so stop reading
+            }
+        };
+
+        route_actions(&shared, actions);
+        shared.note_tx_kick();
+        shared.note_timer_kick();
+        shared.maybe_handle_stop();
+    }
+}
+
+fn route_actions(shared: &Arc<SessionShared>, actions: Vec<InboundAction>) {
+    for a in actions {
+        match a {
+            InboundAction::StreamData { stream_id, chunk } => {
+                let handle = shared.streams.lock().unwrap().get(&stream_id).cloned();
+                if let Some(h) = handle {
+                    let signer = shared.signer.clone();
+                    let res = h
+                        .inner
+                        .lock()
+                        .unwrap()
+                        .deliver(&*signer, chunk, shared.now());
+                    match res {
+                        Ok(()) => {
+                            h.recv_notify.notify_waiters();
+                            shared.maybe_retire_stream(stream_id);
+                        }
+                        Err(_) => {
+                            shared.reset_stream(stream_id, "verify_or_seq", true);
+                        }
+                    }
+                } else {
+                    shared
+                        .control
+                        .lock()
+                        .unwrap()
+                        .mark_retired(stream_id, RetiredOutcome::Reset("unknown".into()));
+                }
+            }
+
+            InboundAction::StreamCredit { stream_id, credits } => {
+                let handle = shared.streams.lock().unwrap().get(&stream_id).cloned();
+                if let Some(h) = handle {
+                    if h.inner
+                        .lock()
+                        .unwrap()
+                        .apply_credit(credits, shared.now())
+                        .is_ok()
+                    {
+                        h.send_notify.notify_waiters();
+                    }
+                }
+            }
+            InboundAction::ResetStream { stream_id, reason } => {
+                shared.reset_stream(stream_id, &reason, false);
+            }
+            InboundAction::NewPeerStream {
+                stream_id,
+                kind,
+                channel_context,
+            } => {
+                let peer_max_frame = shared.control.lock().unwrap().peer_max_frame();
+                let peer_window = shared.control.lock().unwrap().peer_window();
+                let machine = StreamInner::new(
+                    stream_id,
+                    kind.clone(),
+                    peer_window,
+                    shared.stream_window,
+                    channel_context,
+                    shared.now(),
+                );
+                let stream = Stream::new(stream_id, kind, machine, peer_max_frame, shared.clone());
+                shared.streams.lock().unwrap().insert(stream_id, stream);
+                shared.pending_accept.lock().unwrap().push_back(stream_id);
+                shared.accept_notify.notify_waiters();
+            }
+            InboundAction::SessionFailed { .. } => {
+                shared.maybe_handle_stop();
+            }
+        }
+    }
+}
+
+async fn writer_task(
+    shared: Arc<SessionShared>,
+    writer: Arc<dyn DynFrameWriter>,
+    mut write_rx: mpsc::Receiver<WriteCmd>,
+    close_timeout: Duration,
+) {
+    loop {
+        // Priority 1: control frames.
+        let ctl_frame = shared.control.lock().unwrap().poll_transmit();
+        if let Some(frame) = ctl_frame {
+            if frame.ty == FrameType::Close as u8 {
+                let _ = writer.write_boxed(&frame, Some(close_timeout)).await;
+                break;
+            }
+            match writer.write_boxed(&frame, None).await {
+                Ok(()) => continue,
+                Err(e) => {
+                    shared.control.lock().unwrap().on_write_error(e);
+                    shared.maybe_handle_stop();
+                    break;
+                }
+            }
+        }
+        let kick = shared.tx_kick.notified();
+        tokio::pin!(kick);
+        kick.as_mut().enable();
+        if shared.control.lock().unwrap().has_pending_transmit() {
+            continue;
+        }
+        tokio::select! {
+            biased;
+            _ = kick => { /* loop back to priority 1 */ }
+            cmd = write_rx.recv() => {
+                match cmd {
+                    Some(WriteCmd::Frame { frame, ack }) => {
+                        let res = writer.write_boxed(&frame, None).await;
+                        match &res {
+                            Ok(()) => {
+                                if let Some(tx) = ack { let _ = tx.send(Ok(())); }
+                            }
+                            Err(e) => {
+                                if let Some(tx) = ack { let _ = tx.send(Err(e.clone())); }
+                                shared.control.lock().unwrap().on_write_error(e.clone());
+                                shared.maybe_handle_stop();
+                                break;
+                            }
+                        }
+                    }
+                    Some(WriteCmd::Close { frame }) => {
+                        let _ = writer.write_boxed(&frame, Some(close_timeout)).await;
+                        break;
+                    }
+                    Some(WriteCmd::Shutdown) => break,
+                    None => break, // all senders dropped
+                }
+            }
+        }
+    }
+
+    let _ = writer.shutdown_boxed(close_timeout).await;
+
+    let err = shared.control.lock().unwrap().close_error();
+    shared.closed_tx.send_replace(Some(err));
+}
+
+async fn timer_task(shared: Arc<SessionShared>) {
+    loop {
+        let now = shared.now();
+        let unix = shared.unix();
+
+        // Fire control timers and compute the next control deadline.
+        let next_control = {
+            let mut ctl = shared.control.lock().unwrap();
+            ctl.on_timeout(now, unix);
+            ctl.poll_timeout(now, unix)
+        };
+        shared.maybe_handle_stop();
+
+        // Idle sweep. O(streams) but only runs on timer wakeups, not per frame.
+        shared.sweep_idle_streams(now);
+
+        // Wake writer if any control frame is pending (e.g. ping just generated).
+        if shared.control.lock().unwrap().has_pending_transmit() {
+            shared.note_tx_kick();
+        }
+
+        // Wait for wakeup.
+        let kick = shared.timer_kick.notified();
+        tokio::pin!(kick);
+        kick.as_mut().enable();
+
+        match next_control {
+            Some(d) => {
+                tokio::select! {
+                    _ = kick => {}
+                    _ = tokio::time::sleep_until(tokio::time::Instant::from_std(d)) => {}
+                }
+            }
+            None => kick.await,
+        }
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        let _ = self.proto.stop_tx.send_if_modified(|v| {
-            if v.is_none() {
-                *v = Some(AegisError::bare(ErrorCode::CLOSED));
-                true
-            } else {
-                false
-            }
-        });
+        {
+            let mut ctl = self.shared.control.lock().unwrap();
+            ctl.close("session dropped");
+        }
+        self.shared.note_tx_kick();
         for t in self.tasks.lock().unwrap().drain(..) {
             t.abort();
         }
-        self.proto.closed_tx.send_replace(true);
+        self.shared
+            .closed_tx
+            .send_replace(Some(AegisError::msg(ErrorCode::CLOSED, "session dropped")));
     }
+}
+
+#[allow(dead_code)]
+enum IoWriteCmd {
+    Data(Bytes),
+    Flush(oneshot::Sender<Result<(), AegisError>>),
+    Shutdown(oneshot::Sender<Result<(), AegisError>>),
+}
+
+type RecvBoxFut = Pin<Box<dyn Future<Output = Result<Option<Bytes>, AegisError>> + Send>>;
+
+pub struct StreamIo {
+    stream: Arc<Stream>,
+    max_chunk: usize,
+    read_buf: Bytes,
+    read_eof: bool,
+    read_fut: Option<RecvBoxFut>,
+    write_tx: mpsc::Sender<IoWriteCmd>,
+    flush_rx: Option<oneshot::Receiver<Result<(), AegisError>>>,
+    shutdown_rx: Option<oneshot::Receiver<Result<(), AegisError>>>,
+    writer_task: JoinHandle<()>,
+}
+
+impl StreamIo {
+    pub fn new(stream: Arc<Stream>, queue: usize) -> Result<Self, AegisError> {
+        let max_chunk = stream.max_chunk();
+        if max_chunk == 0 {
+            return Err(AegisError::msg(
+                ErrorCode::UNAUTHENTICATED,
+                "TUNNEL_NO_ROOM:tunnel stream max_chunk is 0",
+            ));
+        }
+        let (tx, mut rx) = mpsc::channel::<IoWriteCmd>(queue.max(1));
+        let st = stream.clone();
+        let writer_task = tokio::spawn(async move {
+            let mut failed: Option<AegisError> = None;
+            while let Some(cmd) = rx.recv().await {
+                match cmd {
+                    IoWriteCmd::Data(b) => {
+                        if failed.is_none() {
+                            if let Err(e) = st.send(b, false, None).await {
+                                failed = Some(e);
+                            }
+                        }
+                    }
+                    IoWriteCmd::Flush(ack) => {
+                        let _ = ack.send(failed.clone().map_or(Ok(()), Err));
+                    }
+                    IoWriteCmd::Shutdown(ack) => {
+                        let res = if let Some(ref e) = failed {
+                            Err(e.clone())
+                        } else if st.send_closed() {
+                            Ok(())
+                        } else {
+                            st.send(Bytes::new(), true, None).await
+                        };
+                        let _ = ack.send(res);
+                        break;
+                    }
+                }
+            }
+        });
+
+        Ok(Self {
+            stream,
+            max_chunk,
+            read_buf: Bytes::new(),
+            read_eof: false,
+            read_fut: None,
+            write_tx: tx,
+            flush_rx: None,
+            shutdown_rx: None,
+            writer_task,
+        })
+    }
+}
+
+impl Drop for StreamIo {
+    fn drop(&mut self) {
+        self.writer_task.abort();
+    }
+}
+
+fn aegis_to_io(e: AegisError) -> io::Error {
+    io::Error::new(io::ErrorKind::BrokenPipe, e.to_string())
+}
+
+impl AsyncRead for StreamIo {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        if buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        loop {
+            if !self.read_buf.is_empty() {
+                let n = self.read_buf.len().min(buf.remaining());
+                buf.put_slice(&self.read_buf.split_to(n));
+                return Poll::Ready(Ok(()));
+            }
+            if self.read_eof {
+                return Poll::Ready(Ok(()));
+            }
+            if self.read_fut.is_none() {
+                let st = self.stream.clone();
+                self.read_fut = Some(Box::pin(async move { st.recv(None).await }));
+            }
+            match self.read_fut.as_mut().unwrap().as_mut().poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(res) => {
+                    self.read_fut = None;
+                    match res {
+                        Ok(Some(chunk)) => self.read_buf = chunk,
+                        Ok(None) => {
+                            self.read_eof = true;
+                            return Poll::Ready(Ok(()));
+                        }
+                        Err(e) => return Poll::Ready(Err(aegis_to_io(e))),
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl AsyncWrite for StreamIo {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        if buf.is_empty() {
+            return Poll::Ready(Ok(0));
+        }
+        self.flush_rx = None;
+
+        // Direct write via the shared stream
+        let st = self.stream.clone();
+        let max_chunk = self.max_chunk;
+        let chunk = Bytes::copy_from_slice(&buf[..buf.len().min(max_chunk)]);
+
+        let fut = Box::pin(async move { st.send(chunk, false, None).await });
+        let mut fut = fut;
+        match fut.as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(buf.len().min(max_chunk))),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(aegis_to_io(e))),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.flush_rx.is_none() {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            if self.write_tx.try_send(IoWriteCmd::Flush(ack_tx)).is_err() {
+                // Channel full or closed — no-op flush, next write will surface errors
+                return Poll::Ready(Ok(()));
+            }
+            self.flush_rx = Some(ack_rx);
+        }
+        match Pin::new(self.flush_rx.as_mut().unwrap()).poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(Ok(()))) => {
+                self.flush_rx = None;
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Ok(Err(e))) => {
+                self.flush_rx = None;
+                Poll::Ready(Err(aegis_to_io(e)))
+            }
+            Poll::Ready(Err(_)) => {
+                self.flush_rx = None;
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if self.shutdown_rx.is_none() {
+            let (ack_tx, ack_rx) = oneshot::channel();
+            let _ = self.write_tx.try_send(IoWriteCmd::Shutdown(ack_tx));
+            self.shutdown_rx = Some(ack_rx);
+        }
+        match Pin::new(self.shutdown_rx.as_mut().unwrap()).poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(Ok(()))) => {
+                self.shutdown_rx = None;
+                Poll::Ready(Ok(()))
+            }
+            Poll::Ready(Ok(Err(e))) => {
+                self.shutdown_rx = None;
+                Poll::Ready(Err(aegis_to_io(e)))
+            }
+            Poll::Ready(Err(_)) => {
+                self.shutdown_rx = None;
+                Poll::Ready(Ok(()))
+            }
+        }
+    }
+}
+
+/// Tunnel stream kind.
+pub const TUNNEL_KIND: &str = "aegis.tunnel.v1";
+
+/// Forward one direction of a tunnel stream, preserving order and FIN.
+pub async fn pump_stream(src: Arc<Stream>, dst: Arc<Stream>) -> Result<(), AegisError> {
+    let limit = dst.max_chunk();
+    if limit == 0 {
+        return Err(AegisError::msg(
+            ErrorCode::TUNNEL_NO_ROOM,
+            "next hop max_chunk is 0",
+        ));
+    }
+    while let Some(data) = src.recv(None).await? {
+        let mut off = 0;
+        while off < data.len() {
+            let end = (off + limit).min(data.len());
+            dst.send(data.slice(off..end), false, None).await?;
+            off = end;
+        }
+    }
+    if !dst.send_closed() {
+        dst.send(Bytes::new(), true, None).await?;
+    }
+    Ok(())
+}
+
+/// Bidirectional, half-close-correct tunnel forwarding.
+pub async fn forward_tunnel(a: Arc<Stream>, b: Arc<Stream>) -> Result<(), AegisError> {
+    let mut ab = tokio::spawn(pump_stream(a.clone(), b.clone()));
+    let mut ba = tokio::spawn(pump_stream(b.clone(), a.clone()));
+
+    let res = tokio::select! {
+        r1 = &mut ab => {
+            match r1 {
+                Ok(Ok(())) => match ba.await {
+                    Ok(r2) => r2,
+                    Err(e) => Err(AegisError::msg(ErrorCode::RELAY_JOIN, e.to_string())),
+                },
+                Ok(Err(e)) => { ba.abort(); Err(e) }
+                Err(e) => { ba.abort(); Err(AegisError::msg(ErrorCode::RELAY_JOIN, e.to_string())) }
+            }
+        }
+        r2 = &mut ba => {
+            match r2 {
+                Ok(Ok(())) => match ab.await {
+                    Ok(r1) => r1,
+                    Err(e) => Err(AegisError::msg(ErrorCode::RELAY_JOIN, e.to_string())),
+                },
+                Ok(Err(e)) => { ab.abort(); Err(e) }
+                Err(e) => { ab.abort(); Err(AegisError::msg(ErrorCode::RELAY_JOIN, e.to_string())) }
+            }
+        }
+    };
+
+    if res.is_err() {
+        a.cancel("relay_forward_failed");
+        b.cancel("relay_forward_failed");
+    }
+    res
 }

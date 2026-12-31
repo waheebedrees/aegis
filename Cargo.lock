@@ -9,6 +9,7 @@ dependencies = [
  "aegis-crypto",
  "aegis-proto",
  "aegis-tls",
+ "aegis-types",
  "bytes",
  "rcgen",
  "rustls",
@@ -59,10 +60,6 @@ dependencies = [
 
 [[package]]
 name = "aegis-rpc"
-version = "0.1.0"
-
-[[package]]
-name = "aegis-stream"
 version = "0.1.0"
 
 [[package]]

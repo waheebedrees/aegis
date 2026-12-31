@@ -664,7 +664,7 @@ impl FixedStreamTable {
 /// Zero-allocation, HashDoS-immune stateful replay and sequence guard.
 #[derive(Debug)]
 pub struct DirectionalSession {
-    signer: HmacStreamSigner,
+    signer: Arc<HmacStreamSigner>,
     send_table: FixedStreamTable,
     recv_table: FixedStreamTable,
 }
@@ -673,16 +673,19 @@ impl DirectionalSession {
     #[must_use]
     pub fn new(signer: HmacStreamSigner) -> Self {
         Self {
-            signer,
+            signer: Arc::new(signer),
             send_table: FixedStreamTable::new(),
             recv_table: FixedStreamTable::new(),
         }
     }
     /// Borrow the underlying stateless [`HmacStreamSigner`].
-    pub const fn stateless(&self) -> &HmacStreamSigner {
-        &self.signer
+    pub fn stateless(&self) -> Arc<HmacStreamSigner> {
+        self.signer.clone()
     }
-
+    ///
+    pub fn signer(&self) -> Arc<HmacStreamSigner> {
+        Arc::clone(&self.signer)
+    }
     /// Fast O(log N) header pre-check before reading payload bytes from the socket.
     pub fn precheck_recv_header(&mut self, header: &ChunkHeader) -> Result<usize, AegisError> {
         let len_usize = usize::try_from(header.payload_len).map_err(|_| {

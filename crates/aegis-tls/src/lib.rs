@@ -99,7 +99,7 @@ const PINNED_TLS13_SCHEMES: &[SignatureScheme] = &[
 ];
 
 fn unauth(code: &'static str, msg: &'static str) -> AegisError {
-    AegisError::msg(ErrorCode::UNAUTHENTICATED, msg)
+    AegisError::msg(ErrorCode::UNAUTHENTICATED, format!("{code}:{msg}"))
 }
 fn reject_cert() -> rustls::Error {
     rustls::Error::InvalidCertificate(CertificateError::ApplicationVerificationFailure)
@@ -1202,7 +1202,7 @@ pub struct Pem<'a> {
     pub key: &'a [u8],
 }
 
-struct BudgetedIo<IO> {
+pub struct BudgetedIo<IO> {
     inner: IO,
     remaining: Option<usize>,
 }
@@ -1232,7 +1232,7 @@ impl<IO> BudgetedIo<IO> {
     }
 }
 
-impl<IO: AsyncRead + Unpin> AsyncRead for BudgetedIo<IO> {
+impl<IO: AsyncRead + AsyncWrite + Unpin> AsyncRead for BudgetedIo<IO> {
     fn poll_read(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -1251,7 +1251,7 @@ impl<IO: AsyncRead + Unpin> AsyncRead for BudgetedIo<IO> {
     }
 }
 
-impl<IO: AsyncWrite + Unpin> AsyncWrite for BudgetedIo<IO> {
+impl<IO: AsyncWrite + AsyncRead + Unpin> AsyncWrite for BudgetedIo<IO> {
     fn poll_write(
         self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -1436,20 +1436,20 @@ impl Endpoint {
 /// Authenticated TLS 1.3 connection with dual-clock expiry cutoffs and
 /// built-in bounded, zero-allocation frame I/O.
 pub struct TlsConnection<IO> {
-    stream: Option<TlsStream<BudgetedIo<IO>>>,
-    peer_id: SpiffeId,
+    pub stream: TlsStream<BudgetedIo<IO>>,
+    pub peer_id: SpiffeId,
     window: ValidityWindow,
-    mode: Mode,
+    pub mode: Mode,
     kx_group: NamedGroup,
     binding: Secret32,
     session: DirectionalSession,
     read_deadline: Pin<Box<Sleep>>,
     role: Role, // ADD
-    write_deadline: Pin<Box<Sleep>>,
 }
 
 impl<IO> TlsConnection<IO> {
     /// Local role for this connection.
+    #[must_use]
     pub fn role(&self) -> Role {
         self.role
     }
@@ -1501,8 +1501,8 @@ impl<IO> TlsConnection<IO> {
     }
     /// Borrow the stateless [`HmacStreamSigner`].
     #[must_use]
-    pub const fn signer(&self) -> &HmacStreamSigner {
-        self.session.stateless()
+    pub fn signer(&self) -> Arc<HmacStreamSigner> {
+        self.session.signer()
     }
     /// Mutably borrow the stateful [`DirectionalSession`].
     pub fn directional_session(&mut self) -> &mut DirectionalSession {
@@ -1512,7 +1512,7 @@ impl<IO> TlsConnection<IO> {
 impl Endpoint {
     pub async fn handshake<IO>(&self, io: IO) -> Result<TlsConnection<IO>, AegisError>
     where
-        IO: AsyncRead + AsyncWrite + Unpin,
+        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         if self.local_window.remaining(wall_now()?).is_none() {
             return Err(AegisError::caller("LOCAL_CERT_EXPIRED"));
@@ -1591,17 +1591,18 @@ impl Endpoint {
         let (binding, signer) =
             derive_session_secrets(exporter_raw.expose(), self.mode.alpn())?.into_parts(role);
         drop(exporter_raw);
+
         Ok(TlsConnection {
-            stream: Some(tls),
+            stream: tls,
             peer_id,
             window,
             mode: self.mode,
             kx_group,
-            role: peer_role,
+            role: role,
             binding,
             session: DirectionalSession::new(signer),
+
             read_deadline: Box::pin(sleep_until(deadline)),
-            write_deadline: Box::pin(sleep_until(deadline)),
         })
     }
 }

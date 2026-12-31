@@ -5,12 +5,11 @@ members = [
     "crates/aegis-crypto",
     "crates/aegis-tls",
     "crates/aegis-proto",
-    "crates/aegis-stream",
     "crates/aegis-e2e",
     "crates/aegis-channel",
     "crates/aegis-channel-authz",
     "crates/aegis-rpc",
-    "crates/aegis",
+    "crates/aegis", 
 ]
 
 default-members = ["crates/aegis"]

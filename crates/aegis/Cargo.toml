@@ -11,6 +11,7 @@ tokio.workspace = true
 tokio-util.workspace = true 
 rustls.workspace = true 
 tokio-rustls.workspace = true 
+aegis-types.workspace = true 
 aegis-proto.workspace = true 
 aegis-crypto.workspace = true 
 aegis-tls.workspace = true 

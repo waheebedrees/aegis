@@ -547,6 +547,7 @@ impl ErrorCode {
     pub const CA_TRUST_FAILED: Self = Self(0x0407);
     pub const CERT_RELOAD_FAILED: Self = Self(0x0408);
     pub const UNAUTHENTICATED: Self = Self(0x0409);
+
     // ── 0x05xx: Handshake ──
     pub const BAD_HELLO: Self = Self(0x0501);
     pub const VERSION_MISMATCH: Self = Self(0x0502);
@@ -570,9 +571,9 @@ impl ErrorCode {
     pub const SEND_BUSY: Self = Self(0x060b);
     pub const MAC_MISMATCH: Self = Self(0x060c);
     pub const VERIFY_FAILED: Self = Self(0x060d);
-    pub const RESET: Self = Self(0x060d);
-    pub const OPEN_TIMEOUT: Self = Self(0x060d);
-    pub const ACCEPT_TIMEOUT: Self = Self(0x060d);
+    pub const RESET: Self = Self(0x060e);
+    pub const OPEN_TIMEOUT: Self = Self(0x060f);
+    pub const ACCEPT_TIMEOUT: Self = Self(0x0610);
 
     // ── 0x07xx: Connection ──
     pub const PEER_CLOSE: Self = Self(0x0701);
@@ -642,6 +643,9 @@ impl ErrorCode {
     pub const IDEMPOTENCY_CONFLICT: Self = Self(0x0c01);
     pub const IDEMPOTENCY_IN_FLIGHT: Self = Self(0x0c02);
 
+    pub const TUNNEL_NO_ROOM: Self = Self(0x0611);
+    pub const RELAY_JOIN: Self = Self(0x0612);
+
     /// Every code this build recognizes.
     pub const ALL: &'static [ErrorCode] = &[
         Self::BAD_FRAME_LENGTH,
@@ -663,6 +667,7 @@ impl ErrorCode {
         Self::IDLE_TIMEOUT,
         Self::READ_TIMEOUT,
         Self::WRITE_TIMEOUT,
+        Self::READ_CLOSED,
         Self::TLS_HANDSHAKE,
         Self::TLS_TIMEOUT,
         Self::TLS_POLICY,
@@ -682,6 +687,7 @@ impl ErrorCode {
         Self::CA_EMPTY,
         Self::CA_TRUST_FAILED,
         Self::CERT_RELOAD_FAILED,
+        Self::UNAUTHENTICATED,
         Self::BAD_HELLO,
         Self::VERSION_MISMATCH,
         Self::HANDSHAKE_EOF,
@@ -698,12 +704,18 @@ impl ErrorCode {
         Self::BAD_SEQUENCE,
         Self::FLOW_CONTROL,
         Self::CREDIT_OVERRUN,
+        Self::CREDIT_TIMEOUT,
         Self::SEND_BUSY,
         Self::MAC_MISMATCH,
+        Self::VERIFY_FAILED,
         Self::RESET,
+        Self::OPEN_TIMEOUT,
+        Self::ACCEPT_TIMEOUT,
         Self::PEER_CLOSE,
         Self::PEER_ERROR,
         Self::PEER_EOF,
+        Self::TUNNEL_NO_ROOM,
+        Self::RELAY_JOIN,
         Self::WRITER_EXITED,
         Self::CONNECTION_CLOSED,
         Self::CONNECT_TIMEOUT,
@@ -718,6 +730,7 @@ impl ErrorCode {
         Self::BAD_CONFIG,
         Self::BAD_ADMISSION,
         Self::BAD_TIMEOUT,
+        Self::INTERNAL,
         Self::PAYLOAD_INVALID,
         Self::UNKNOWN_OPERATION,
         Self::UNKNOWN_MESSAGE_KIND,
@@ -780,6 +793,7 @@ impl ErrorCode {
             0x0204 => "IDLE_TIMEOUT",
             0x0205 => "READ_TIMEOUT",
             0x0206 => "WRITE_TIMEOUT",
+            0x0207 => "READ_CLOSED",
             0x0301 => "TLS_HANDSHAKE",
             0x0302 => "TLS_TIMEOUT",
             0x0303 => "TLS_POLICY",
@@ -799,6 +813,7 @@ impl ErrorCode {
             0x0406 => "CA_EMPTY",
             0x0407 => "CA_TRUST_FAILED",
             0x0408 => "CERT_RELOAD_FAILED",
+            0x0409 => "UNAUTHENTICATED",
             0x0501 => "BAD_HELLO",
             0x0502 => "VERSION_MISMATCH",
             0x0503 => "HANDSHAKE_EOF",
@@ -815,9 +830,13 @@ impl ErrorCode {
             0x0607 => "BAD_SEQUENCE",
             0x0608 => "FLOW_CONTROL",
             0x0609 => "CREDIT_OVERRUN",
-            0x060a => "SEND_BUSY",
-            0x060b => "MAC_MISMATCH",
-            0x060c => "RESET",
+            0x060a => "CREDIT_TIMEOUT",
+            0x060b => "SEND_BUSY",
+            0x060c => "MAC_MISMATCH",
+            0x060d => "VERIFY_FAILED",
+            0x060e => "RESET",
+            0x060f => "OPEN_TIMEOUT",
+            0x0610 => "ACCEPT_TIMEOUT",
             0x0701 => "PEER_CLOSE",
             0x0702 => "PEER_ERROR",
             0x0703 => "PEER_EOF",
@@ -835,6 +854,7 @@ impl ErrorCode {
             0x0804 => "BAD_CONFIG",
             0x0805 => "BAD_ADMISSION",
             0x0806 => "BAD_TIMEOUT",
+            0x0807 => "INTERNAL",
             0x0901 => "PAYLOAD_INVALID",
             0x0902 => "UNKNOWN_OPERATION",
             0x0903 => "UNKNOWN_MESSAGE_KIND",
@@ -873,6 +893,8 @@ impl ErrorCode {
             0x0b10 => "PROFILE_DEGRADED",
             0x0c01 => "IDEMPOTENCY_CONFLICT",
             0x0c02 => "IDEMPOTENCY_IN_FLIGHT",
+            0x0611 => "TUNNEL_NO_ROOM",
+            0x0612 => "RELAY_JOIN",
             _ => "UNKNOWN",
         }
     }
@@ -899,7 +921,8 @@ impl ErrorCode {
     pub fn severity(self) -> Severity {
         use ErrorCode as E;
         match self {
-            E::TLS_HANDSHAKE
+            E::READ_CLOSED
+            | E::TLS_HANDSHAKE
             | E::TLS_TIMEOUT
             | E::TLS_POLICY
             | E::TLS_CONFIG
@@ -918,6 +941,7 @@ impl ErrorCode {
             | E::CA_EMPTY
             | E::CA_TRUST_FAILED
             | E::CERT_RELOAD_FAILED
+            | E::UNAUTHENTICATED
             | E::PEER_CLOSE
             | E::PEER_ERROR
             | E::PEER_EOF
@@ -931,13 +955,16 @@ impl ErrorCode {
             | E::BAD_CONFIG
             | E::BAD_ADMISSION
             | E::BAD_TIMEOUT
+            | E::INTERNAL
             | E::HANDSHAKE_TIMEOUT
             | E::BAD_HELLO
             | E::VERSION_MISMATCH
             | E::HANDSHAKE_EOF
             | E::DUPLICATE_HELLO
             | E::UNEXPECTED_OPEN
-            | E::MAC_MISMATCH => Severity::Fatal,
+            | E::MAC_MISMATCH
+            | E::VERIFY_FAILED
+            | E::RELAY_JOIN => Severity::Fatal,
 
             E::IDLE_TIMEOUT
             | E::FRAME_TIMEOUT
@@ -945,7 +972,10 @@ impl ErrorCode {
             | E::WRITE_TIMEOUT
             | E::TRUNCATED
             | E::TRUNCATED_TOKEN
+            | E::CREDIT_TIMEOUT
             | E::SEND_BUSY
+            | E::OPEN_TIMEOUT
+            | E::ACCEPT_TIMEOUT
             | E::OVERLOADED
             | E::BACKPRESSURE
             | E::RATE_LIMIT
@@ -1013,8 +1043,9 @@ impl ErrorCode {
             | E::NO_TASK
             | E::CLOSED
             | E::ERASED
-            | E::IDEMPOTENCY_CONFLICT => Severity::Terminal,
-
+            | E::IDEMPOTENCY_CONFLICT
+            | E::RESET
+            | E::TUNNEL_NO_ROOM => Severity::Terminal,
             _ => Severity::Fatal,
         }
     }
@@ -1038,7 +1069,6 @@ impl ErrorCode {
         Self(v)
     }
 }
-
 // ══════════════════════════════════════════════════════════════════════════
 // BoundedString & ErrorDetail
 // ══════════════════════════════════════════════════════════════════════════
