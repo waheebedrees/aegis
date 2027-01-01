@@ -571,20 +571,17 @@ impl SessionControl {
         token: Bytes,
         pop: Bytes,
     ) -> Result<OpenResult, AegisError> {
-
-    
         let can_init = self.tls_context.is_client() || self.bidi();
         if !can_init {
             return Err(AegisError::caller("cannot initiate streams"));
         }
 
-
-
         let stream_id = self.next_sid;
         if stream_id > MAX_STREAM_ID {
             return Err(AegisError::caller("STREAM_ID_EXHAUSTED"));
         }
-        let next_sid = stream_id.checked_add(2)
+        let next_sid = stream_id
+            .checked_add(2)
             .ok_or_else(|| AegisError::caller("STREAM_ID_EXHAUSTED"))?;
         let frame = make_open_stream(stream_id, kind, payload.clone(), token.clone(), pop.clone())?;
         if frame.payload_len() > self.peer_max_frame() {
@@ -966,12 +963,6 @@ impl StreamInner {
         (self.peer_window as u64).saturating_sub(in_flight)
     }
 
-    pub fn max_chunk(&self, peer_max_frame: usize) -> usize {
-        let overhead = FIXED_OVERHEAD + STREAM_MAC_BYTES + 8;
-        let room = peer_max_frame.saturating_sub(overhead);
-        MAX_CHUNK_BYTES.min(self.peer_window as usize).min(room)
-    }
-
     /// Phase 1 of `send`. Pure check; caller holds `send_lock` so `send_seq`
     /// cannot advance between this and `commit_send`.
     pub fn check_send(
@@ -1126,7 +1117,8 @@ impl StreamInner {
 
 pub struct Stream {
     stream_id: u32,
-    kind: Arc<str>,
+    max_chunk: usize,
+    kind: String,
     inner: Mutex<StreamInner>,
     send_lock: AsyncMutex<()>,
     recv_lock: AsyncMutex<()>,
@@ -1137,16 +1129,17 @@ pub struct Stream {
 }
 
 impl Stream {
-    fn new(
-        stream_id: u32,
-        kind: String,
-        inner: StreamInner,
-        peer_max_frame: usize,
-        shared: Arc<SessionShared>,
-    ) -> Arc<Self> {
+    fn new(inner: StreamInner, shared: Arc<SessionShared>, peer_max_frame: usize) -> Arc<Self> {
+        let stream_id = inner.stream_id;
+        let kind = inner.kind.clone();
+        let overhead = FIXED_OVERHEAD + STREAM_MAC_BYTES + 8;
+        let room = peer_max_frame.saturating_sub(overhead);
+        let max_chunk = MAX_CHUNK_BYTES.min(inner.peer_window as usize).min(room);
+
         Arc::new(Self {
             stream_id,
-            kind: Arc::from(kind),
+            kind,
+            max_chunk,
             inner: Mutex::new(inner),
             send_lock: AsyncMutex::new(()),
             recv_lock: AsyncMutex::new(()),
@@ -1163,7 +1156,7 @@ impl Stream {
         &self.kind
     }
     pub fn max_chunk(&self) -> usize {
-        self.inner.lock().unwrap().max_chunk(self.peer_max_frame)
+        self.max_chunk
     }
 
     pub fn state(&self) -> StreamState {
@@ -1336,9 +1329,9 @@ impl Stream {
 
         match timeout {
             None => do_recv.await,
-            Some(d) => tokio::time::timeout(d, do_recv)
-                .await
-                .map_err(|_| AegisError::msg(ErrorCode::READ_TIMEOUT, self.stream_id.to_string()))?,
+            Some(d) => tokio::time::timeout(d, do_recv).await.map_err(|_| {
+                AegisError::msg(ErrorCode::READ_TIMEOUT, self.stream_id.to_string())
+            })?,
         }
     }
 
@@ -1554,7 +1547,7 @@ impl Session {
                 .map_err(|_| self.shared.conn_closed_error())?;
 
             let now = self.shared.now();
-            let stream = {
+            let (stream, ack_rx) = {
                 let mut streams = self.shared.streams.lock().unwrap();
                 let mut ctl = self.shared.control.lock().unwrap();
                 if ctl.stopped() {
@@ -1568,36 +1561,36 @@ impl Session {
                 let peer_max_frame = ctl.peer_max_frame();
                 let inner = StreamInner::new(
                     open.stream_id,
-                    open.kind.clone(),
+                    open.kind,
                     open.peer_window,
                     self.shared.stream_window,
                     open.channel_context,
                     now,
                 );
-                let stream = Stream::new(
-                    open.stream_id,
-                    open.kind,
-                    inner,
-                    peer_max_frame,
-                    self.shared.clone(),
-                );
+                let stream = Stream::new(inner, self.shared.clone(), peer_max_frame);
                 streams.insert(open.stream_id, stream.clone());
-                // Enqueue while still holding `ctl` so OpenStream frames enter
-                // `write_tx` in strictly increasing stream_id order.
+                let (act_tx, act_rx) = oneshot::channel();
                 permit.send(WriteCmd::Frame {
                     frame: open.frame,
-                    ack: None,
+                    ack: Some(act_tx),
                 });
-                stream
-            };
 
+                (stream, act_rx)
+            };
             self.shared.note_tx_kick();
+            // Return only once the OPEN frame is actually on the wire.
+            // This guarantees any subsequent CANCEL / DATA for this sid is
+            // ordered *after* the OPEN in the writer task's view too.
+            ack_rx
+                .await
+                .map_err(|_| self.shared.conn_closed_error())??;
             Ok::<_, AegisError>(stream)
         };
         tokio::time::timeout(eff_timeout, do_open)
             .await
             .map_err(|_| AegisError::bare(ErrorCode::OPEN_TIMEOUT))?
     }
+
     pub async fn accept(&self, timeout: Option<Duration>) -> Result<Arc<Stream>, AegisError> {
         let fut = async {
             loop {
@@ -1754,7 +1747,7 @@ fn route_actions(shared: &Arc<SessionShared>, actions: Vec<InboundAction>) {
             } => {
                 let peer_max_frame = shared.control.lock().unwrap().peer_max_frame();
                 let peer_window = shared.control.lock().unwrap().peer_window();
-                let machine = StreamInner::new(
+                let inner = StreamInner::new(
                     stream_id,
                     kind.clone(),
                     peer_window,
@@ -1762,7 +1755,7 @@ fn route_actions(shared: &Arc<SessionShared>, actions: Vec<InboundAction>) {
                     channel_context,
                     shared.now(),
                 );
-                let stream = Stream::new(stream_id, kind, machine, peer_max_frame, shared.clone());
+                let stream = Stream::new( inner, shared.clone(), peer_max_frame);
                 shared.streams.lock().unwrap().insert(stream_id, stream);
                 shared.pending_accept.lock().unwrap().push_back(stream_id);
                 shared.accept_notify.notify_waiters();
@@ -1837,7 +1830,7 @@ async fn writer_task(
     let err = {
         let mut ctl = shared.control.lock().unwrap();
         ctl.mark_closed();
-        ctl.close_error()        
+        ctl.close_error()
     };
 
     shared.closed_tx.send_replace(Some(err));
@@ -2159,6 +2152,5 @@ pub async fn forward_tunnel(a: Arc<Stream>, b: Arc<Stream>) -> Result<(), AegisE
     }
     res
 }
-
 
 

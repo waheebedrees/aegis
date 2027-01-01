@@ -10,7 +10,7 @@
 )]
 
 pub mod codec;
-pub mod frame;
 pub mod config;
+pub mod frame;
 pub mod session;
 pub mod stream;

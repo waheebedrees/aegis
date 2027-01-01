@@ -777,14 +777,20 @@ async fn cancel_is_bounded_and_does_not_kill_session() -> Result<()> {
         Ok(stream) => {
             // Fast path: the queue had room, so timeout never fired.
             // That's correct behaviour — 1 ms is plenty for a synchronous op.
-            assert!(elapsed < Duration::from_millis(50), "unexpectedly slow: {elapsed:?}");
+            assert!(
+                elapsed < Duration::from_millis(50),
+                "unexpectedly slow: {elapsed:?}"
+            );
             stream.cancel("test cleanup");
         }
         Err(e) => {
             // Timeout path is allowed, but the code must be OPEN_TIMEOUT,
             // not a caller error that got rewritten into it.
-            assert_eq!(e.code, ErrorCode::OPEN_TIMEOUT,
-                    "caller error was masked as something else: {e}");
+            assert_eq!(
+                e.code,
+                ErrorCode::OPEN_TIMEOUT,
+                "caller error was masked as something else: {e}"
+            );
         }
     }
     Ok(())
