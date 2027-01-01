@@ -6,7 +6,7 @@ use aegis_tls::{
     Endpoint, KxPolicy, Materials, Mode, SpiffeAdapter, authorize_id, authorize_member_of,
 };
 
-use aegis_proto::stream::{Session, Stream, TlsContext};
+use aegis_proto::session::{Session, Stream, TlsContext};
 use bytes::Bytes;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;

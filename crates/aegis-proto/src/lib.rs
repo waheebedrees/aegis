@@ -10,10 +10,7 @@
 )]
 
 pub mod codec;
-///  frame wire
 pub mod frame;
-
 pub mod config;
-pub mod proto;
 pub mod session;
 pub mod stream;

@@ -215,7 +215,7 @@ pub struct SessionControl {
 
     nonces: Box<dyn NonceSource>,
     cert_expiry: Option<i64>,
-    pear_limit: PeerLimit,
+    peer_limit: PeerLimit,
     close_frame: Option<Frame>,
 }
 
@@ -251,29 +251,29 @@ impl SessionControl {
         self.tls_context.is_client()
     }
     pub fn peer_window(&self) -> u32 {
-        self.pear_limit.peer_window
+        self.peer_limit.peer_window
     }
     pub fn bidi(&self) -> bool {
-        self.pear_limit.bidi
+        self.peer_limit.bidi
     }
     pub fn peer_max_frame(&self) -> usize {
-        self.pear_limit.peer_max_frame
+        self.peer_limit.peer_max_frame
     }
     pub fn peer_max_streams(&self) -> u32 {
-        self.pear_limit.peer_max_streams
+        self.peer_limit.peer_max_streams
     }
     pub fn peer_max_streams_cap(&self) -> usize {
-        self.pear_limit
+        self.peer_limit
             .peer_max_streams
             .min(self.config.max_streams) as usize
     }
 
     pub fn negotiated_features(&self) -> u32 {
-        self.pear_limit.negotiated_features
+        self.peer_limit.negotiated_features
     }
 
     pub fn peer_limit(&self) -> &PeerLimit {
-        &self.pear_limit
+        &self.peer_limit
     }
 
     pub fn is_retired(&self, sid: u32) -> bool {
@@ -394,6 +394,13 @@ impl SessionControl {
         frame: Frame,
         _now: Instant,
     ) -> Result<Option<InboundAction>, AegisError> {
+        eprintln!(
+            "on_open_stream: sid={} last_peer_sid={} retired={} is_client={}",
+            frame.stream_id,
+            self.last_peer_sid,
+            self.retired_map.contains_key(&frame.stream_id),
+            self.tls_context.is_client()
+        );
         let is_client = self.tls_context.is_client();
         let stream_id: u32 = frame.stream_id;
         let (kind, payload) = parse_open_stream_body(&frame.body)?;
@@ -405,11 +412,10 @@ impl SessionControl {
         if stream_id % 2 != expected_parity || stream_id <= self.last_peer_sid {
             return Err(AegisError::bare(ErrorCode::BAD_STREAM_ID));
         }
-
-        self.last_peer_sid = stream_id;
         if self.retired_map.contains_key(&stream_id) {
             return Err(AegisError::bare(ErrorCode::BAD_STREAM_ID));
         }
+        self.last_peer_sid = stream_id;
 
         Ok(Some({
             InboundAction::NewPeerStream {
@@ -565,25 +571,30 @@ impl SessionControl {
         token: Bytes,
         pop: Bytes,
     ) -> Result<OpenResult, AegisError> {
+
+    
         let can_init = self.tls_context.is_client() || self.bidi();
         if !can_init {
             return Err(AegisError::caller("cannot initiate streams"));
         }
 
+
+
         let stream_id = self.next_sid;
         if stream_id > MAX_STREAM_ID {
             return Err(AegisError::caller("STREAM_ID_EXHAUSTED"));
         }
+        let next_sid = stream_id.checked_add(2)
+            .ok_or_else(|| AegisError::caller("STREAM_ID_EXHAUSTED"))?;
         let frame = make_open_stream(stream_id, kind, payload.clone(), token.clone(), pop.clone())?;
         if frame.payload_len() > self.peer_max_frame() {
             return Err(AegisError::caller("FRAME_TOO_LARGE_FOR_PEER"));
         }
         self.registry.require(frame.ty)?.validate(&frame)?;
-        self.next_sid = stream_id + 2;
+        self.next_sid = next_sid;
 
         let channel_context = ChannelContext {
             open_body: frame.body.clone(),
-
             open_payload: payload,
             open_token: token,
             open_pop: pop,
@@ -1114,7 +1125,7 @@ impl StreamInner {
 }
 
 pub struct Stream {
-    sid: u32,
+    stream_id: u32,
     kind: Arc<str>,
     inner: Mutex<StreamInner>,
     send_lock: AsyncMutex<()>,
@@ -1127,14 +1138,14 @@ pub struct Stream {
 
 impl Stream {
     fn new(
-        sid: u32,
+        stream_id: u32,
         kind: String,
         inner: StreamInner,
         peer_max_frame: usize,
         shared: Arc<SessionShared>,
     ) -> Arc<Self> {
         Arc::new(Self {
-            sid,
+            stream_id,
             kind: Arc::from(kind),
             inner: Mutex::new(inner),
             send_lock: AsyncMutex::new(()),
@@ -1146,7 +1157,7 @@ impl Stream {
         })
     }
     pub fn stream_id(&self) -> u32 {
-        self.sid
+        self.stream_id
     }
     pub fn kind(&self) -> &str {
         &self.kind
@@ -1241,13 +1252,13 @@ impl Stream {
                 .map_err(|_| self.shared.conn_closed_error())?;
 
             // Sign — OUTSIDE every mutex. Multiple streams sign in parallel.
-            let mac = self.shared.signer.sign(self.sid, seq, fin, &data)?;
+            let mac = self.shared.signer.sign(self.stream_id, seq, fin, &data)?;
 
             // Commit — synchronous, atomic under machine lock.
             let frame = {
                 let mut m = self.inner.lock().unwrap();
                 m.commit_send(seq, data.len() as u64, fin, self.shared.now())?;
-                make_stream_data(self.sid, seq, &data, mac, fin)?
+                make_stream_data(self.stream_id, seq, &data, mac, fin)?
             };
 
             // Queue (permit already acquired → sync enqueue, no cancellation window).
@@ -1263,7 +1274,7 @@ impl Stream {
                 .map_err(|_| self.shared.conn_closed_error())??;
 
             // Retires stream if remote EOF was already consumed.
-            self.shared.maybe_retire_stream(self.sid);
+            self.shared.maybe_retire_stream(self.stream_id);
             Ok(())
         };
 
@@ -1271,7 +1282,7 @@ impl Stream {
             None => do_send.await,
             Some(d) => tokio::time::timeout(d, do_send)
                 .await
-                .map_err(|_| AegisError::bare(ErrorCode::CREDIT_TIMEOUT))?,
+                .map_err(|_| AegisError::bare(ErrorCode::WRITE_TIMEOUT))?,
         }
     }
 
@@ -1302,14 +1313,14 @@ impl Stream {
                                 .control
                                 .lock()
                                 .unwrap()
-                                .grant_window(self.sid, b.len() as u32);
+                                .grant_window(self.stream_id, b.len() as u32);
                             self.shared.note_tx_kick();
                         }
-                        self.shared.maybe_retire_stream(self.sid);
+                        self.shared.maybe_retire_stream(self.stream_id);
                         return Ok(Some(b));
                     }
                     Ok(StreamRecv::Eof) => {
-                        self.shared.maybe_retire_stream(self.sid);
+                        self.shared.maybe_retire_stream(self.stream_id);
                         return Ok(None);
                     }
                     Ok(StreamRecv::WouldBlock) => {
@@ -1327,7 +1338,7 @@ impl Stream {
             None => do_recv.await,
             Some(d) => tokio::time::timeout(d, do_recv)
                 .await
-                .map_err(|_| AegisError::msg(ErrorCode::READ_TIMEOUT, self.sid.to_string()))?,
+                .map_err(|_| AegisError::msg(ErrorCode::READ_TIMEOUT, self.stream_id.to_string()))?,
         }
     }
 
@@ -1359,7 +1370,7 @@ impl Stream {
 
     pub fn cancel(self: &Arc<Self>, reason: &str) {
         self.shared.reset_stream(
-            self.sid,
+            self.stream_id,
             &format!("local:{}", safe_text(reason, MAX_MESSAGE)),
             true,
         );
@@ -1430,7 +1441,7 @@ impl Session {
         )
         .await;
 
-        let pear_limit = match hs {
+        let peer_limit = match hs {
             Ok(Ok(hello)) => hello,
             Ok(Err(e)) => {
                 writer.shutdown(config.close_write_timeout).await;
@@ -1461,7 +1472,7 @@ impl Session {
                 next_ping: next_ping,
             },
             rate,
-            pear_limit,
+            peer_limit,
             nonces,
             next_sid,
             last_peer_sid: 0,
@@ -1793,7 +1804,6 @@ async fn writer_task(
             continue;
         }
         tokio::select! {
-            biased;
             _ = kick => { /* loop back to priority 1 */ }
             cmd = write_rx.recv() => {
                 match cmd {
@@ -1824,7 +1834,12 @@ async fn writer_task(
 
     let _ = writer.shutdown_boxed(close_timeout).await;
 
-    let err = shared.control.lock().unwrap().close_error();
+    let err = {
+        let mut ctl = shared.control.lock().unwrap();
+        ctl.mark_closed();
+        ctl.close_error()        
+    };
+
     shared.closed_tx.send_replace(Some(err));
 }
 
@@ -1870,7 +1885,9 @@ impl Drop for Session {
     fn drop(&mut self) {
         {
             let mut ctl = self.shared.control.lock().unwrap();
-            ctl.close("session dropped");
+            if !ctl.stopped() {
+                ctl.close("session dropped");
+            }
         }
         self.shared.note_tx_kick();
         for t in self.tasks.lock().unwrap().drain(..) {
@@ -2142,3 +2159,6 @@ pub async fn forward_tunnel(a: Arc<Stream>, b: Arc<Stream>) -> Result<(), AegisE
     }
     res
 }
+
+
+

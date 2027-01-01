@@ -11,7 +11,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use aegis_crypto::Role;
-use aegis_proto::stream::{Session, Stream, TlsContext};
+use aegis_proto::session::{Session, Stream, TlsContext};
 use aegis_tls::{
     Endpoint, KxPolicy, Materials, Mode as TlsMode, SpiffeAdapter, authorize_id,
     authorize_member_of,
@@ -449,8 +449,8 @@ fn mib_per_s(bytes: usize, elapsed: Duration) -> f64 {
 }
 
 async fn open_echo(
-    session: &Arc<aegis_proto::stream::Session>,
-) -> Result<Arc<aegis_proto::stream::Stream>> {
+    session: &Arc<aegis_proto::session::Session>,
+) -> Result<Arc<aegis_proto::session::Stream>> {
     Ok(session
         .open_stream(
             "echo",
@@ -761,8 +761,8 @@ async fn cancel_is_bounded_and_does_not_kill_session() -> Result<()> {
     )?;
     assert_eq!(response, body);
 
-    // Sanity check: caller-side errors are not silently converted to OPEN_TIMEOUT.
-    let err = session
+    let start = Instant::now();
+    let result = session
         .open_stream(
             "echo",
             Bytes::new(),
@@ -771,13 +771,21 @@ async fn cancel_is_bounded_and_does_not_kill_session() -> Result<()> {
             Some(Duration::from_millis(1)),
         )
         .await;
+    let elapsed = start.elapsed();
 
-    // if let Err(e) = err {
-    //     assert!(e.is_ok(), "unexpected open failure: {e:?}");
-
-    // }
-
-    session.close("cancel done").await;
-    server.shutdown().await?;
+    match result {
+        Ok(stream) => {
+            // Fast path: the queue had room, so timeout never fired.
+            // That's correct behaviour — 1 ms is plenty for a synchronous op.
+            assert!(elapsed < Duration::from_millis(50), "unexpectedly slow: {elapsed:?}");
+            stream.cancel("test cleanup");
+        }
+        Err(e) => {
+            // Timeout path is allowed, but the code must be OPEN_TIMEOUT,
+            // not a caller error that got rewritten into it.
+            assert_eq!(e.code, ErrorCode::OPEN_TIMEOUT,
+                    "caller error was masked as something else: {e}");
+        }
+    }
     Ok(())
 }

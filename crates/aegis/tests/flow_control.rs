@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use aegis_proto::stream::{ChannelContext, SendCheck, StreamInner};
+use aegis_proto::session::{ChannelContext, SendCheck, StreamInner};
 use bytes::Bytes;
 
 const PEER_MAX_FRAME: usize = 16_384;

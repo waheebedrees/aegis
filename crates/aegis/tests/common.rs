@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use aegis_crypto::{Role, StreamSigner};
-use aegis_proto::stream::{Session, TlsContext};
+use aegis_proto::session::{Session, TlsContext};
 use bytes::Bytes;
 
 /// Default timeout for test I/O. Generous: flow-control is what we test, not speed.

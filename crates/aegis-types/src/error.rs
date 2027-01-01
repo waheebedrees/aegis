@@ -1044,7 +1044,6 @@ impl ErrorCode {
             | E::CLOSED
             | E::ERASED
             | E::IDEMPOTENCY_CONFLICT
-            | E::RESET
             | E::TUNNEL_NO_ROOM => Severity::Terminal,
             _ => Severity::Fatal,
         }
