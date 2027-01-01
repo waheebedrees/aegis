@@ -1,6 +1,6 @@
 #![allow(dead_code)]
+mod common;
 
-use aegis::svid_gen::TestPki;
 use aegis_types::ErrorCode;
 
 use std::net::SocketAddr;
@@ -10,12 +10,8 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
-use aegis_crypto::Role;
-use aegis_proto::session::{Session, Stream, TlsContext};
-use aegis_tls::{
-    Endpoint, KxPolicy, Materials, Mode as TlsMode, SpiffeAdapter, authorize_id,
-    authorize_member_of,
-};
+use aegis_proto::session::{Session, Stream};
+use aegis_tls::Endpoint;
 use aegis_types::error::AegisError;
 use bytes::{Bytes, BytesMut};
 use tokio::net::{TcpListener, TcpStream};
@@ -24,6 +20,8 @@ use tokio::task::{JoinHandle, JoinSet};
 use tokio::time::{sleep, timeout};
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+
+use crate::common::TestPkiMaterial;
 
 pub const TRUST_DOMAIN: &str = "aegis.internal";
 pub const SERVER_ID: &str = "spiffe://aegis.internal/ns/prod/sa/server";
@@ -36,92 +34,14 @@ pub const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const ACCEPT_IDLE: Duration = Duration::from_secs(30);
 pub const DRAIN_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// One CA per test server. Both endpoints MUST use the same `TestPkiMaterial`.
-#[derive(Clone)]
-pub struct TestPkiMaterial {
-    ca: Vec<u8>,
-    server_der: Vec<u8>,
-    server_key: Vec<u8>,
-    client_der: Vec<u8>,
-    client_key: Vec<u8>,
-}
-
-impl TestPkiMaterial {
-    pub fn new() -> Self {
-        let pki = TestPki::new();
-        let (server_der, server_key) = pki.issue(SERVER_ID, Role::Server);
-        let (client_der, client_key) = pki.issue(CLIENT_ID, Role::Client);
-
-        Self {
-            ca: pki.ca_der().to_vec(),
-            server_der: server_der.as_slice().to_vec(),
-            server_key: server_key.as_slice().to_vec(),
-            client_der: client_der.as_slice().to_vec(),
-            client_key: client_key.as_slice().to_vec(),
-        }
-    }
-
-    pub fn server_endpoint(&self) -> Result<Arc<Endpoint>> {
-        let authorizer = authorize_member_of(&format!("spiffe://{TRUST_DOMAIN}"))?;
-        let adapter = SpiffeAdapter::new(SERVER_ID, TRUST_DOMAIN, Some(CLIENT_ID), authorizer)?;
-
-        let ep = Endpoint::from_der(
-            Role::Server,
-            TlsMode::E2e,
-            KxPolicy::HybridFirst,
-            adapter,
-            Materials {
-                roots_der: &[self.ca.as_slice()],
-                chain_der: &[self.server_der.as_slice()],
-                key_pkcs8_der: self.server_key.as_slice(),
-            },
-            CONTEXT,
-        )?;
-        Ok(Arc::new(ep))
-    }
-
-    pub fn client_endpoint(&self) -> Result<Arc<Endpoint>> {
-        let adapter = SpiffeAdapter::new(
-            CLIENT_ID,
-            TRUST_DOMAIN,
-            Some(SERVER_ID),
-            authorize_id(SERVER_ID)?,
-        )?;
-
-        let ep = Endpoint::from_der(
-            Role::Client,
-            TlsMode::E2e,
-            KxPolicy::HybridFirst,
-            adapter,
-            Materials {
-                roots_der: &[self.ca.as_slice()],
-                chain_der: &[self.client_der.as_slice()],
-                key_pkcs8_der: self.client_key.as_slice(),
-            },
-            CONTEXT,
-        )?;
-        Ok(Arc::new(ep))
-    }
-}
-
 pub async fn connect(pki: &TestPkiMaterial, addr: SocketAddr) -> Result<Session> {
     let ep = pki.client_endpoint()?;
     let socket = TcpStream::connect(addr).await?;
     socket.set_nodelay(true)?;
 
     let conn = timeout(HANDSHAKE_TIMEOUT, ep.handshake(socket)).await??;
-    let signer = conn.signer();
-    let role = conn.role();
-    let not_after = conn.not_after();
-    let stream = conn.stream; // move last
 
-    let tls = TlsContext {
-        not_after,
-        clock_skew: Duration::from_secs(60),
-        role,
-    };
-
-    Ok(timeout(HANDSHAKE_TIMEOUT, Session::establish(stream, tls, signer)).await??)
+    Ok(timeout(HANDSHAKE_TIMEOUT, Session::establish(conn)).await??)
 }
 
 pub async fn send_all(
@@ -167,6 +87,10 @@ pub enum ServerMode {
         release: Arc<Notify>,
         started: Arc<AtomicBool>,
     },
+    // /// Server initiates one stream to the client with `body`, then goes idle.
+    // ServerPush {
+    //     body: Bytes,
+    // },
 }
 
 #[derive(Clone)]
@@ -312,17 +236,8 @@ async fn serve_connection(
     mut stop: watch::Receiver<bool>,
 ) -> Result<()> {
     let conn = timeout(HANDSHAKE_TIMEOUT, ep.handshake(socket)).await??;
-    let signer = conn.signer();
-    let role = conn.role();
-    let not_after = conn.not_after();
-    let stream = conn.stream;
 
-    let tls = TlsContext {
-        not_after,
-        clock_skew: Duration::from_secs(60),
-        role,
-    };
-    let session = Session::establish(stream, tls, signer).await?;
+    let session = Session::establish(conn).await?;
 
     let mut streams = JoinSet::new();
 

@@ -15,10 +15,8 @@ use std::pin::Pin;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
-use aegis_crypto::{Role, StreamSigner};
-use aegis_types::error::{AegisError, ErrorCode, MAX_MESSAGE, safe_text};
 use bytes::{BufMut, Bytes, BytesMut};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, oneshot, watch};
@@ -37,6 +35,8 @@ use crate::frame::{
     make_session_init, make_stream_data, make_window_update, parse_error_body,
     parse_open_stream_body, parse_reason, parse_stream_data, parse_window_update,
 };
+use aegis_crypto::{Role, StreamSigner};
+use aegis_types::error::{AegisError, ErrorCode, MAX_MESSAGE, safe_text};
 async fn session_hello<IO>(
     config: &TransportConfig,
     reader: &mut FrameReader<tokio::io::ReadHalf<IO>>,
@@ -191,9 +191,10 @@ pub struct OpenResult {
 }
 
 pub struct SessionControl {
+    role: Role,
+
     config: TransportConfig,
     registry: FrameRegistry,
-    tls_context: TlsContext,
     rate: RateLimiter,
     phase: PhaseState,
 
@@ -214,7 +215,7 @@ pub struct SessionControl {
     ping_outbox: VecDeque<Frame>,
 
     nonces: Box<dyn NonceSource>,
-    cert_expiry: Option<i64>,
+    deadline: Instant,
     peer_limit: PeerLimit,
     close_frame: Option<Frame>,
 }
@@ -248,7 +249,7 @@ impl SessionControl {
         &self.config
     }
     pub fn is_client(&self) -> bool {
-        self.tls_context.is_client()
+        self.role.is_client()
     }
     pub fn peer_window(&self) -> u32 {
         self.peer_limit.peer_window
@@ -399,9 +400,9 @@ impl SessionControl {
             frame.stream_id,
             self.last_peer_sid,
             self.retired_map.contains_key(&frame.stream_id),
-            self.tls_context.is_client()
+            self.role.is_client()
         );
-        let is_client = self.tls_context.is_client();
+        let is_client = self.role.is_client();
         let stream_id: u32 = frame.stream_id;
         let (kind, payload) = parse_open_stream_body(&frame.body)?;
         let expected_parity = if is_client { 0 } else { 1 };
@@ -476,7 +477,7 @@ impl SessionControl {
             }
         }
     }
-    pub fn poll_timeout(&self, now: Instant, unix: i64) -> Option<Instant> {
+    pub fn poll_timeout(&self) -> Option<Instant> {
         if self.stopped() {
             return None;
         }
@@ -488,14 +489,8 @@ impl SessionControl {
             });
         };
 
-        if let Some(deadline) = self.cert_expiry {
-            if unix >= deadline {
-                consider(now);
-            } else {
-                let sleep_s = ((deadline - unix) as u64).min(30);
-                consider(now + Duration::from_secs(sleep_s));
-            }
-        }
+        consider(self.deadline);
+
         match &self.phase {
             PhaseState::Active { next_ping, .. } => consider(*next_ping),
             _ => return None,
@@ -512,14 +507,13 @@ impl SessionControl {
         }
     }
 
-    pub fn on_timeout(&mut self, now: Instant, unix: i64) {
+    pub fn on_timeout(&mut self, now: Instant) {
         if self.stopped() {
             return;
         }
-        if let Some(deadline) = self.cert_expiry {
-            if unix >= deadline {
-                return self.fail(AegisError::bare(ErrorCode::CERT_EXPIRED));
-            }
+
+        if now >= self.deadline {
+            return self.fail(AegisError::bare(ErrorCode::CERT_EXPIRED));
         }
         let next_ping = match &self.phase {
             PhaseState::Active { next_ping, .. } => *next_ping,
@@ -571,7 +565,7 @@ impl SessionControl {
         token: Bytes,
         pop: Bytes,
     ) -> Result<OpenResult, AegisError> {
-        let can_init = self.tls_context.is_client() || self.bidi();
+        let can_init = self.role.is_client() || self.bidi();
         if !can_init {
             return Err(AegisError::caller("cannot initiate streams"));
         }
@@ -693,18 +687,6 @@ impl SessionControl {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct TlsContext {
-    pub not_after: i64,
-    pub clock_skew: Duration,
-    pub role: Role,
-}
-impl TlsContext {
-    pub fn is_client(&self) -> bool {
-        self.role == Role::Client
-    }
-}
-
 pub enum WriteCmd {
     Frame {
         frame: Frame,
@@ -727,19 +709,19 @@ struct SessionShared {
     tx_kick: Notify,
     signer: Arc<dyn StreamSigner>,
     now_fn: Box<dyn Fn() -> Instant + Send + Sync>,
-    unix_fn: Box<dyn Fn() -> i64 + Send + Sync>,
     failed_once: AtomicBool,
     op_timeout: Duration,
     stream_window: usize,
     stream_idle_timeout: Duration,
+
+    role: Role,
+    peer_id: aegis_tls::SpiffeId,
+    deadline: Instant,
 }
 
 impl SessionShared {
     fn now(&self) -> Instant {
         (self.now_fn)()
-    }
-    fn unix(&self) -> i64 {
-        (self.unix_fn)()
     }
 
     fn conn_closed_error(&self) -> AegisError {
@@ -752,6 +734,7 @@ impl SessionShared {
     fn note_timer_kick(&self) {
         self.timer_kick.notify_one();
     }
+
     pub(crate) fn maybe_retire_stream(&self, sid: u32) {
         let is_done = {
             let streams = self.streams.lock().unwrap();
@@ -1377,6 +1360,18 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn peer_id(&self) -> &aegis_tls::SpiffeId {
+        &self.shared.peer_id
+    }
+    pub fn peer_uri(&self) -> &str {
+        self.shared.peer_id.as_str()
+    }
+    pub fn role(&self) -> Role {
+        self.shared.role
+    }
+    pub fn deadline(&self) -> Instant {
+        self.shared.deadline
+    }
     /// Clone of the internal `closed` watch receiver. Fires `true` exactly once
     /// when the session finishes shutting down (supervisor completion or `Drop`).
     pub fn closed_rx(&self) -> tokio::sync::watch::Receiver<Option<AegisError>> {
@@ -1387,7 +1382,7 @@ impl Session {
         self.closed_rx.borrow().is_some()
     }
     pub fn is_client(&self) -> bool {
-        self.shared.control.lock().unwrap().is_client()
+        self.role().is_client()
     }
     pub fn features(&self) -> u32 {
         self.shared.control.lock().unwrap().negotiated_features()
@@ -1397,19 +1392,17 @@ impl Session {
         self.shared.streams.lock().unwrap().len()
     }
 
-    pub async fn establish<IO>(
-        tls_stream: IO,
-        tls_context: TlsContext,
-        signer: Arc<dyn StreamSigner>,
-    ) -> Result<Self, AegisError>
+    pub async fn establish<IO>(conn: aegis_tls::TlsConnection<IO>) -> Result<Self, AegisError>
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
-        let cert_expiry = (tls_context.not_after > 0).then(|| {
-            tls_context
-                .not_after
-                .saturating_sub(tls_context.clock_skew.as_secs() as i64)
-        });
+        let deadline = conn.deadline().into(); // Instant, monotonic
+        let role = conn.role();
+        let peer_id = *conn.peer_spiffe_id(); // Copy
+        // let binding = *conn.channel_binding();   // copy [u8; 32]
+        let signer: Arc<dyn StreamSigner> = conn.signer();
+        let tls_stream = conn.stream;
+
         let config = TransportConfig::default();
         let op_timeout = config.op_timeout;
         let close_timeout = config.close_write_timeout;
@@ -1454,13 +1447,13 @@ impl Session {
         let nonces = Box::new(OsNonceSource);
 
         let next_ping = Instant::now() + config.ping_interval;
-        let next_sid = if tls_context.is_client() { 1 } else { 2 };
+        let next_sid = if role.is_client() { 1 } else { 2 };
 
         let core = Mutex::new(SessionControl {
             config,
+            deadline,
             registry,
-            cert_expiry,
-            tls_context,
+            role,
             phase: PhaseState::Active {
                 next_ping: next_ping,
             },
@@ -1485,6 +1478,9 @@ impl Session {
 
         let shared = Arc::new(SessionShared {
             control: core,
+            deadline,
+            peer_id,
+            role,
             streams: Mutex::new(HashMap::new()),
             pending_accept: Mutex::new(VecDeque::new()),
             write_tx,
@@ -1494,12 +1490,6 @@ impl Session {
             tx_kick: Notify::new(),
             signer,
             now_fn: Box::new(Instant::now),
-            unix_fn: Box::new(|| {
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .map(|d| d.as_secs() as i64)
-                    .unwrap_or(0)
-            }),
             failed_once: AtomicBool::new(false),
             op_timeout,
             stream_window,
@@ -1516,8 +1506,6 @@ impl Session {
         let writer_handle =
             tokio::spawn(writer_task(shared.clone(), writer, write_rx, close_timeout));
         let timer_handle = tokio::spawn(timer_task(shared.clone()));
-        // let reader_abort = reader_handle.abort_handle();
-        // let writer_abort = writer_handle.abort_handle();
 
         let session = Session {
             shared,
@@ -1574,7 +1562,6 @@ impl Session {
                     frame: open.frame,
                     ack: Some(act_tx),
                 });
-
                 (stream, act_rx)
             };
             self.shared.note_tx_kick();
@@ -1755,7 +1742,7 @@ fn route_actions(shared: &Arc<SessionShared>, actions: Vec<InboundAction>) {
                     channel_context,
                     shared.now(),
                 );
-                let stream = Stream::new( inner, shared.clone(), peer_max_frame);
+                let stream = Stream::new(inner, shared.clone(), peer_max_frame);
                 shared.streams.lock().unwrap().insert(stream_id, stream);
                 shared.pending_accept.lock().unwrap().push_back(stream_id);
                 shared.accept_notify.notify_waiters();
@@ -1796,6 +1783,7 @@ async fn writer_task(
         if shared.control.lock().unwrap().has_pending_transmit() {
             continue;
         }
+
         tokio::select! {
             _ = kick => { /* loop back to priority 1 */ }
             cmd = write_rx.recv() => {
@@ -1839,13 +1827,11 @@ async fn writer_task(
 async fn timer_task(shared: Arc<SessionShared>) {
     loop {
         let now = shared.now();
-        let unix = shared.unix();
-
         // Fire control timers and compute the next control deadline.
         let next_control = {
             let mut ctl = shared.control.lock().unwrap();
-            ctl.on_timeout(now, unix);
-            ctl.poll_timeout(now, unix)
+            ctl.on_timeout(now);
+            ctl.poll_timeout()
         };
         shared.maybe_handle_stop();
 
@@ -2152,5 +2138,3 @@ pub async fn forward_tunnel(a: Arc<Stream>, b: Arc<Stream>) -> Result<(), AegisE
     }
     res
 }
-
-

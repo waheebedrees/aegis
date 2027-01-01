@@ -49,6 +49,7 @@ name = "aegis-proto"
 version = "0.1.0"
 dependencies = [
  "aegis-crypto",
+ "aegis-tls",
  "aegis-types",
  "bytes",
  "getrandom 0.2.17",

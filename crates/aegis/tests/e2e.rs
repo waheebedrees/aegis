@@ -7,9 +7,13 @@ use tokio::time::Instant;
 
 use common::{TIMEOUT, echo_server, payload, session_pair};
 
+use crate::common::TestPkiMaterial;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn echo_round_trip_over_single_stream() {
-    let (client, server) = session_pair().await;
+    let pki = TestPkiMaterial::new();
+
+    let (client, server) = session_pair(&pki).await.unwrap();
     tokio::spawn(echo_server(server));
 
     let stream = client
@@ -29,7 +33,9 @@ async fn echo_round_trip_over_single_stream() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_streams_keep_payloads_isolated() {
-    let (client, server) = session_pair().await;
+    let pki = TestPkiMaterial::new();
+
+    let (client, server) = session_pair(&pki).await.unwrap();
     tokio::spawn(echo_server(server));
 
     const N: usize = 16;
@@ -58,8 +64,9 @@ async fn concurrent_streams_keep_payloads_isolated() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn close_finishes_within_deadline() {
-    let (client, _server) = session_pair().await;
+    let pki = TestPkiMaterial::new();
 
+    let (client, _server) = session_pair(&pki).await.unwrap();
     let started = Instant::now();
     client.close("test").await;
     let elapsed = started.elapsed();
@@ -70,8 +77,9 @@ async fn close_finishes_within_deadline() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recv_timeout_fires_when_peer_silent() {
-    let (client, _server) = session_pair().await; // server never accepts
+    let pki = TestPkiMaterial::new();
 
+    let (client, _server) = session_pair(&pki).await.unwrap();
     let stream = client
         .open_stream("silent", Bytes::new(), Bytes::new(), Bytes::new(), TIMEOUT)
         .await
@@ -83,8 +91,9 @@ async fn recv_timeout_fires_when_peer_silent() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cancelled_stream_reports_reset_on_recv() {
-    let (client, _server) = session_pair().await;
+    let pki = TestPkiMaterial::new();
 
+    let (client, _server) = session_pair(&pki).await.unwrap();
     let stream = client
         .open_stream("x", Bytes::new(), Bytes::new(), Bytes::new(), TIMEOUT)
         .await

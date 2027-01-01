@@ -250,6 +250,10 @@ impl Role {
             Self::Server => Self::Client,
         }
     }
+    ///
+    pub fn is_client(&self) -> bool {
+        self == &Role::Client
+    }
 }
 
 /// Session secrets derived from the TLS 1.3 exporter.

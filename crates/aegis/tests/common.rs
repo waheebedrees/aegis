@@ -3,87 +3,121 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use aegis_crypto::{Role, StreamSigner};
-use aegis_proto::session::{Session, TlsContext};
+use aegis::svid_gen::TestPki;
+use aegis_crypto::Role;
+use aegis_proto::session::Session;
+use aegis_tls::{
+    Endpoint, KxPolicy, Materials, Mode as TlsMode, SpiffeAdapter, authorize_id,
+    authorize_member_of,
+};
 use bytes::Bytes;
 
+use tokio::time::timeout;
+
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
+pub const TRUST_DOMAIN: &str = "aegis.internal";
+pub const SERVER_ID: &str = "spiffe://aegis.internal/ns/prod/sa/server";
+pub const CLIENT_ID: &str = "spiffe://aegis.internal/ns/prod/sa/client";
+pub const CONTEXT: &[u8] = b"aegis-prod-v1";
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default timeout for test I/O. Generous: flow-control is what we test, not speed.
 pub const TIMEOUT: Option<Duration> = Some(Duration::from_secs(5));
 
-// ---- deterministic signer: same input -> same MAC, no real crypto ----
-
-fn fnv(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h
+/// One CA per test server. Both endpoints MUST use the same `TestPkiMaterial`.
+#[derive(Clone)]
+pub struct TestPkiMaterial {
+    ca: Vec<u8>,
+    server_der: Vec<u8>,
+    server_key: Vec<u8>,
+    client_der: Vec<u8>,
+    client_key: Vec<u8>,
 }
 
-fn mac_for(sid: u32, seq: u64, fin: bool, data: &[u8]) -> [u8; 32] {
-    let mut mac = [0u8; 32];
-    let seed = fnv(&sid.to_be_bytes()) ^ fnv(&seq.to_be_bytes()) ^ fnv(&[fin as u8]) ^ fnv(data);
-    mac[..8].copy_from_slice(&seed.to_be_bytes());
-    mac // NOT secure — fine for tests, catches corruption
-}
+impl TestPkiMaterial {
+    pub fn new() -> Self {
+        let pki = TestPki::new();
+        let (server_der, server_key) = pki.issue(SERVER_ID, Role::Server);
+        let (client_der, client_key) = pki.issue(CLIENT_ID, Role::Client);
 
-pub struct TestSigner;
-
-// Adjust the MAC type if your StreamSigner trait uses something other than [u8; 32].
-impl StreamSigner for TestSigner {
-    fn sign(
-        &self,
-        sid: u32,
-        seq: u64,
-        fin: bool,
-        data: &[u8],
-    ) -> Result<[u8; 32], aegis_types::error::AegisError> {
-        Ok(mac_for(sid, seq, fin, data))
-    }
-    fn verify(
-        &self,
-        sid: u32,
-        seq: u64,
-        fin: bool,
-        data: &[u8],
-        mac: &[u8],
-    ) -> Result<(), aegis_types::error::AegisError> {
-        if mac == mac_for(sid, seq, fin, data) {
-            Ok(())
-        } else {
-            Err(aegis_types::error::AegisError::bare(
-                aegis_types::error::ErrorCode::VERIFY_FAILED,
-            ))
+        Self {
+            ca: pki.ca_der().to_vec(),
+            server_der: server_der.as_slice().to_vec(),
+            server_key: server_key.as_slice().to_vec(),
+            client_der: client_der.as_slice().to_vec(),
+            client_key: client_key.as_slice().to_vec(),
         }
+    }
+
+    pub fn server_endpoint(&self) -> Result<Arc<Endpoint>> {
+        let authorizer = authorize_member_of(&format!("spiffe://{TRUST_DOMAIN}"))?;
+        let adapter = SpiffeAdapter::new(SERVER_ID, TRUST_DOMAIN, Some(CLIENT_ID), authorizer)?;
+
+        let ep = Endpoint::from_der(
+            Role::Server,
+            TlsMode::E2e,
+            KxPolicy::HybridFirst,
+            adapter,
+            Materials {
+                roots_der: &[self.ca.as_slice()],
+                chain_der: &[self.server_der.as_slice()],
+                key_pkcs8_der: self.server_key.as_slice(),
+            },
+            CONTEXT,
+        )?;
+        Ok(Arc::new(ep))
+    }
+
+    pub fn client_endpoint(&self) -> Result<Arc<Endpoint>> {
+        let adapter = SpiffeAdapter::new(
+            CLIENT_ID,
+            TRUST_DOMAIN,
+            Some(SERVER_ID),
+            authorize_id(SERVER_ID)?,
+        )?;
+
+        let ep = Endpoint::from_der(
+            Role::Client,
+            TlsMode::E2e,
+            KxPolicy::HybridFirst,
+            adapter,
+            Materials {
+                roots_der: &[self.ca.as_slice()],
+                chain_der: &[self.client_der.as_slice()],
+                key_pkcs8_der: self.client_key.as_slice(),
+            },
+            CONTEXT,
+        )?;
+        Ok(Arc::new(ep))
     }
 }
 
 // ---- session pair over an in-memory pipe: no TLS, no TCP, no ports ----
 
-pub async fn session_pair() -> (Arc<Session>, Arc<Session>) {
+pub async fn session_pair(pki: &TestPkiMaterial) -> Result<(Arc<Session>, Arc<Session>)> {
     let (client_io, server_io) = tokio::io::duplex(256 * 1024);
 
-    let mk_ctx = |role| TlsContext {
-        not_after: 0,
-        clock_skew: Duration::ZERO,
-        role,
-    };
+    let client_ep = pki.client_endpoint()?;
+    let server_ep = pki.server_endpoint()?;
 
-    let client = tokio::spawn(Session::establish(
-        client_io,
-        mk_ctx(Role::Client),
-        Arc::new(TestSigner),
-    ));
-    let server = tokio::spawn(Session::establish(
-        server_io,
-        mk_ctx(Role::Server),
-        Arc::new(TestSigner),
-    ));
+    let (client_conn, server_conn) = tokio::try_join!(
+        async {
+            let conn = timeout(HANDSHAKE_TIMEOUT, client_ep.handshake(client_io)).await??;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(conn)
+        },
+        async {
+            let conn = timeout(HANDSHAKE_TIMEOUT, server_ep.handshake(server_io)).await??;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(conn)
+        }
+    )?;
 
-    let client = client.await.unwrap().expect("client session");
-    let server = server.await.unwrap().expect("server session");
-    (Arc::new(client), Arc::new(server))
+    let (client, server) = tokio::join!(
+        Session::establish(client_conn),
+        Session::establish(server_conn),
+    );
+
+    let client = client?;
+    let server = server?;
+    Ok((Arc::new(client), Arc::new(server)))
 }
 
 // ---- echo server: replies with what it gets, then sends EOF ----

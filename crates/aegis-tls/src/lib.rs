@@ -58,12 +58,11 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
-use tokio::time::{Instant, Sleep, sleep_until, timeout};
+use tokio::time::{Instant, timeout};
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 
 use aegis_crypto::{
-    DirectionalSession, HmacStreamSigner, Role, SECRET_LENGTH, Secret, Secret32, ct_eq,
-    derive_session_secrets, selftest,
+    HmacStreamSigner, Role, SECRET_LENGTH, Secret, Secret32, ct_eq, derive_session_secrets,
 };
 
 use aegis_types::error::{AegisError, ErrorCode};
@@ -108,6 +107,12 @@ fn wall_now() -> Result<Duration, AegisError> {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| AegisError::msg(ErrorCode::CLOCK, "system clock is before UNIX_EPOCH"))
+}
+
+fn unix_now() -> Result<i64, AegisError> {
+    let seconds = wall_now().unwrap().as_secs();
+
+    i64::try_from(seconds).map_err(|_| AegisError::msg(ErrorCode::CLOCK, "timestamp overflow"))
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1278,6 +1283,7 @@ enum RoleConfig {
     Server(Arc<ServerConfig>),
 }
 pub struct Endpoint {
+    local_identity: SpiffeId,
     config: RoleConfig,
     local_window: ValidityWindow,
     mode: Mode,
@@ -1286,6 +1292,16 @@ pub struct Endpoint {
 }
 
 impl Endpoint {
+    pub fn local_window(&self) -> (i64, i64) {
+        (self.local_window.not_before, self.local_window.not_after)
+    }
+    pub fn local_identity(&self) -> &SpiffeId {
+        &self.local_identity
+    }
+    pub fn identity_str(&self) -> &str {
+        self.local_identity.as_str()
+    }
+
     pub fn from_der(
         role: Role,
         mode: Mode,
@@ -1348,7 +1364,6 @@ impl Endpoint {
         key: PrivateKeyDer<'static>,
         exporter_context: &[u8],
     ) -> Result<Self, AegisError> {
-        selftest()?;
         if exporter_context.len() > MAX_EXPORTER_CONTEXT {
             return Err(AegisError::caller("BAD_EXPORTER_CONTEXT"));
         }
@@ -1423,8 +1438,11 @@ impl Endpoint {
                 RoleConfig::Server(Arc::new(cfg))
             }
         };
+
+        let local_identity = SpiffeId::parse(local_id.as_str()).unwrap();
         Ok(Self {
             config,
+            local_identity,
             local_window,
             mode,
             kx,
@@ -1437,14 +1455,14 @@ impl Endpoint {
 /// built-in bounded, zero-allocation frame I/O.
 pub struct TlsConnection<IO> {
     pub stream: TlsStream<BudgetedIo<IO>>,
-    pub peer_id: SpiffeId,
+    peer_id: SpiffeId,
+    role: Role, // ADD
+    deadline: Instant,
+    mode: Mode,
     window: ValidityWindow,
-    pub mode: Mode,
     kx_group: NamedGroup,
     binding: Secret32,
-    session: DirectionalSession,
-    read_deadline: Pin<Box<Sleep>>,
-    role: Role, // ADD
+    signer: Arc<HmacStreamSigner>,
 }
 
 impl<IO> TlsConnection<IO> {
@@ -1453,7 +1471,16 @@ impl<IO> TlsConnection<IO> {
     pub fn role(&self) -> Role {
         self.role
     }
-
+    #[must_use]
+    pub fn expired(&self) -> bool {
+        if Instant::now() >= self.deadline {
+            return true;
+        }
+        match unix_now() {
+            Ok(unix) => unix >= self.window.not_after,
+            Err(_) => false, // wall clock broken; monotonic is source of truth
+        }
+    }
     /// Verified peer SPIFFE URI string.
     #[must_use]
     pub fn peer_id(&self) -> &str {
@@ -1477,7 +1504,7 @@ impl<IO> TlsConnection<IO> {
     /// Monotonic cutoff instant.
     #[must_use]
     pub fn deadline(&self) -> Instant {
-        self.read_deadline.deadline()
+        self.deadline
     }
     /// Negotiated TLS 1.3 key-exchange group.
     #[must_use]
@@ -1502,11 +1529,7 @@ impl<IO> TlsConnection<IO> {
     /// Borrow the stateless [`HmacStreamSigner`].
     #[must_use]
     pub fn signer(&self) -> Arc<HmacStreamSigner> {
-        self.session.signer()
-    }
-    /// Mutably borrow the stateful [`DirectionalSession`].
-    pub fn directional_session(&mut self) -> &mut DirectionalSession {
-        &mut self.session
+        Arc::clone(&self.signer)
     }
 }
 impl Endpoint {
@@ -1600,9 +1623,8 @@ impl Endpoint {
             kx_group,
             role: role,
             binding,
-            session: DirectionalSession::new(signer),
-
-            read_deadline: Box::pin(sleep_until(deadline)),
+            signer: Arc::new(signer),
+            deadline: deadline,
         })
     }
 }

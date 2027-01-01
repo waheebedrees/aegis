@@ -6,7 +6,7 @@ use aegis_tls::{
     Endpoint, KxPolicy, Materials, Mode, SpiffeAdapter, authorize_id, authorize_member_of,
 };
 
-use aegis_proto::session::{Session, Stream, TlsContext};
+use aegis_proto::session::{Session, Stream};
 use bytes::Bytes;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
@@ -71,7 +71,7 @@ async fn main() -> Result<()> {
     // Spawn a test client against the live TCP listener
     let client_task = tokio::spawn(async move {
         let socket = TcpStream::connect("127.0.0.1:8443").await?;
-        let conn = client_ep.handshake(socket).await?;
+        let conn: aegis_tls::TlsConnection<TcpStream> = client_ep.handshake(socket).await?;
         println!(
             "[client] TCP handshake OK -> peer={}, alpn={}, kx={:?}",
             conn.peer_id(),
@@ -79,20 +79,10 @@ async fn main() -> Result<()> {
             conn.negotiated_kx_group()
         );
 
-        let signer = conn.signer();
-        let role = conn.role();
-        let not_after = conn.not_after();
         let peer_id = conn.peer_id().to_owned();
-        let binding = *conn.channel_binding(); // for higher-layer binding if needed
-        let stream = conn.stream; // move last
+        let binding: [u8; 32] = *conn.channel_binding(); // for higher-layer binding if needed
 
-        let tls_ctx = TlsContext {
-            not_after,
-            clock_skew: Duration::from_secs(60),
-            role,
-        };
-
-        let session = Session::establish(stream, tls_ctx, signer).await?;
+        let session = Session::establish(conn).await?;
 
         println!("client role: {:?}", session.is_client());
         // ---- 9. Open a stream and exchange data ----
@@ -158,20 +148,10 @@ async fn handle_connection(socket: TcpStream, endpoint: Arc<Endpoint>) -> Result
         conn.negotiated_kx_group()
     );
 
-    let signer = conn.signer();
-    let role = conn.role();
-    let not_after = conn.not_after();
     let peer_id = conn.peer_id().to_owned();
-    let binding = *conn.channel_binding(); // for higher-layer binding if needed
-    let stream = conn.stream; // move last
+    let binding: [u8; 32] = *conn.channel_binding(); // for higher-layer binding if needed
 
-    let tls_ctx = TlsContext {
-        not_after,
-        clock_skew: Duration::from_secs(60),
-        role,
-    };
-
-    let session = Session::establish(stream, tls_ctx, signer).await?;
+    let session = Session::establish(conn).await?;
 
     println!("server role: {:?}", session.is_client());
 

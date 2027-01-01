@@ -9,6 +9,7 @@ publish      = { workspace = true }
 [dependencies]
 aegis-types.workspace = true
 aegis-crypto.workspace = true
+aegis-tls.workspace = true
 bytes.workspace = true                     
 tokio = { workspace = true, features = ["io-util", "time", "sync", "macros"] }
 tokio-util.workspace = true
